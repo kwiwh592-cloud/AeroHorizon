@@ -1,0 +1,6 @@
+{
+  "name": "AeroHorizon 3D Flight Simulator",
+  "description": "High-fidelity 3D flight simulator featuring Airbus A320, Boeing 737, and Airbus A321 with interactive 3D cockpit, aerodynamics, real-world map tiles, and live weather.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
