@@ -2,6 +2,7 @@ import {
   AircraftId,
   AircraftSpec,
   Airport,
+  AirportRunway,
   FlightSchedule,
   Waypoint,
 } from '../types/aviation';
@@ -361,6 +362,12 @@ export const AIRPORTS: Airport[] = [
     runwayName: '25L',
     runwayLengthM: 3800,
     ilsFreq: '110.50',
+    runways: [
+      { id: '25L', headingDeg: 251, lengthM: 3800, widthM: 45, ilsFreq: '110.50', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '07R' },
+      { id: '07R', headingDeg: 71, lengthM: 3800, widthM: 45, ilsFreq: '109.50', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '25L' },
+      { id: '25R', headingDeg: 251, lengthM: 3048, widthM: 45, ilsFreq: '108.90', hasIls: true, offsetEastM: -119, offsetNorthM: 345, reciprocalId: '07L' },
+      { id: '07L', headingDeg: 71, lengthM: 3048, widthM: 45, ilsFreq: '108.30', hasIls: true, offsetEastM: -119, offsetNorthM: 345, reciprocalId: '25R' },
+    ],
   },
   {
     icao: 'VVNB',
@@ -375,6 +382,12 @@ export const AIRPORTS: Airport[] = [
     runwayName: '11R',
     runwayLengthM: 3800,
     ilsFreq: '108.30',
+    runways: [
+      { id: '11R', headingDeg: 111, lengthM: 3800, widthM: 45, ilsFreq: '108.30', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '29L' },
+      { id: '29L', headingDeg: 291, lengthM: 3800, widthM: 45, ilsFreq: '110.10', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '11R' },
+      { id: '11L', headingDeg: 111, lengthM: 3200, widthM: 45, ilsFreq: '111.30', hasIls: true, offsetEastM: 90, offsetNorthM: 233, reciprocalId: '29R' },
+      { id: '29R', headingDeg: 291, lengthM: 3200, widthM: 45, ilsFreq: '109.70', hasIls: true, offsetEastM: 90, offsetNorthM: 233, reciprocalId: '11L' },
+    ],
   },
   {
     icao: 'VVDN',
@@ -389,6 +402,12 @@ export const AIRPORTS: Airport[] = [
     runwayName: '35R',
     runwayLengthM: 3048,
     ilsFreq: '109.90',
+    runways: [
+      { id: '35R', headingDeg: 352, lengthM: 3048, widthM: 45, ilsFreq: '109.90', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '17L' },
+      { id: '17L', headingDeg: 172, lengthM: 3048, widthM: 45, ilsFreq: '109.10', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '35R' },
+      { id: '35L', headingDeg: 352, lengthM: 3500, widthM: 45, ilsFreq: '110.90', hasIls: true, offsetEastM: -213, offsetNorthM: -30, reciprocalId: '17R' },
+      { id: '17R', headingDeg: 172, lengthM: 3500, widthM: 45, ilsFreq: '108.50', hasIls: true, offsetEastM: -213, offsetNorthM: -30, reciprocalId: '35L' },
+    ],
   },
   {
     icao: 'WSSS',
@@ -403,6 +422,14 @@ export const AIRPORTS: Airport[] = [
     runwayName: '02C',
     runwayLengthM: 4000,
     ilsFreq: '108.90',
+    runways: [
+      { id: '02C', headingDeg: 23, lengthM: 4000, widthM: 60, ilsFreq: '108.90', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '20C' },
+      { id: '20C', headingDeg: 203, lengthM: 4000, widthM: 60, ilsFreq: '109.70', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '02C' },
+      { id: '02L', headingDeg: 23, lengthM: 4000, widthM: 60, ilsFreq: '110.90', hasIls: true, offsetEastM: -331, offsetNorthM: 141, reciprocalId: '20R' },
+      { id: '20R', headingDeg: 203, lengthM: 4000, widthM: 60, ilsFreq: '108.30', hasIls: true, offsetEastM: -331, offsetNorthM: 141, reciprocalId: '02L' },
+      { id: '02R', headingDeg: 23, lengthM: 4000, widthM: 60, ilsFreq: '110.10', hasIls: true, offsetEastM: 1105, offsetNorthM: -469, reciprocalId: '20L' },
+      { id: '20L', headingDeg: 203, lengthM: 4000, widthM: 60, ilsFreq: '111.50', hasIls: true, offsetEastM: 1105, offsetNorthM: -469, reciprocalId: '02R' },
+    ],
   },
   {
     icao: 'RJTT',
@@ -417,6 +444,16 @@ export const AIRPORTS: Airport[] = [
     runwayName: '34R',
     runwayLengthM: 3360,
     ilsFreq: '108.90',
+    runways: [
+      { id: '34R', headingDeg: 337, lengthM: 3360, widthM: 60, ilsFreq: '108.90', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '16L' },
+      { id: '16L', headingDeg: 157, lengthM: 3360, widthM: 60, ilsFreq: '110.50', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '34R' },
+      { id: '34L', headingDeg: 337, lengthM: 3000, widthM: 60, ilsFreq: '111.50', hasIls: true, offsetEastM: -1012, offsetNorthM: -430, reciprocalId: '16R' },
+      { id: '16R', headingDeg: 157, lengthM: 3000, widthM: 60, ilsFreq: '109.90', hasIls: true, offsetEastM: -1012, offsetNorthM: -430, reciprocalId: '34L' },
+      { id: '05', headingDeg: 47, lengthM: 2500, widthM: 60, ilsFreq: '111.70', hasIls: true, offsetEastM: 650, offsetNorthM: -1650, reciprocalId: '23' },
+      { id: '23', headingDeg: 227, lengthM: 2500, widthM: 60, ilsFreq: '111.90', hasIls: true, offsetEastM: 650, offsetNorthM: -1650, reciprocalId: '05' },
+      { id: '04', headingDeg: 42, lengthM: 2500, widthM: 60, ilsFreq: '109.30', hasIls: true, offsetEastM: -650, offsetNorthM: -1250, reciprocalId: '22' },
+      { id: '22', headingDeg: 222, lengthM: 2500, widthM: 60, ilsFreq: '109.50', hasIls: true, offsetEastM: -650, offsetNorthM: -1250, reciprocalId: '04' },
+    ],
   },
   {
     icao: 'KSFO',
@@ -431,6 +468,16 @@ export const AIRPORTS: Airport[] = [
     runwayName: '28R',
     runwayLengthM: 3618,
     ilsFreq: '111.70',
+    runways: [
+      { id: '28R', headingDeg: 284, lengthM: 3618, widthM: 60, ilsFreq: '111.70', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '10L' },
+      { id: '10L', headingDeg: 104, lengthM: 3618, widthM: 60, ilsFreq: '109.55', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '28R' },
+      { id: '28L', headingDeg: 284, lengthM: 3469, widthM: 60, ilsFreq: '109.55', hasIls: true, offsetEastM: -55, offsetNorthM: -222, reciprocalId: '10R' },
+      { id: '10R', headingDeg: 104, lengthM: 3469, widthM: 60, ilsFreq: '110.75', hasIls: true, offsetEastM: -55, offsetNorthM: -222, reciprocalId: '28L' },
+      { id: '01R', headingDeg: 14, lengthM: 2636, widthM: 60, ilsFreq: '110.30', hasIls: true, offsetEastM: -420, offsetNorthM: -60, reciprocalId: '19L' },
+      { id: '19L', headingDeg: 194, lengthM: 2636, widthM: 60, ilsFreq: '108.90', hasIls: true, offsetEastM: -420, offsetNorthM: -60, reciprocalId: '01R' },
+      { id: '01L', headingDeg: 14, lengthM: 2332, widthM: 60, ilsFreq: '108.70', hasIls: true, offsetEastM: -642, offsetNorthM: -5, reciprocalId: '19R' },
+      { id: '19R', headingDeg: 194, lengthM: 2332, widthM: 60, ilsFreq: '111.10', hasIls: true, offsetEastM: -642, offsetNorthM: -5, reciprocalId: '01L' },
+    ],
   },
   {
     icao: 'LFPG',
@@ -445,6 +492,16 @@ export const AIRPORTS: Airport[] = [
     runwayName: '27L',
     runwayLengthM: 4215,
     ilsFreq: '110.35',
+    runways: [
+      { id: '27L', headingDeg: 266, lengthM: 4215, widthM: 45, ilsFreq: '110.35', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '09R' },
+      { id: '09R', headingDeg: 86, lengthM: 4215, widthM: 45, ilsFreq: '110.75', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '27L' },
+      { id: '27R', headingDeg: 266, lengthM: 2700, widthM: 45, ilsFreq: '109.10', hasIls: true, offsetEastM: 26, offsetNorthM: 380, reciprocalId: '09L' },
+      { id: '09L', headingDeg: 86, lengthM: 2700, widthM: 45, ilsFreq: '110.15', hasIls: true, offsetEastM: 26, offsetNorthM: 380, reciprocalId: '27R' },
+      { id: '26R', headingDeg: 266, lengthM: 4200, widthM: 45, ilsFreq: '111.15', hasIls: true, offsetEastM: -110, offsetNorthM: -1550, reciprocalId: '08L' },
+      { id: '08L', headingDeg: 86, lengthM: 4200, widthM: 45, ilsFreq: '108.35', hasIls: true, offsetEastM: -110, offsetNorthM: -1550, reciprocalId: '26R' },
+      { id: '26L', headingDeg: 266, lengthM: 2700, widthM: 45, ilsFreq: '108.55', hasIls: true, offsetEastM: -136, offsetNorthM: -1930, reciprocalId: '08R' },
+      { id: '08R', headingDeg: 86, lengthM: 2700, widthM: 45, ilsFreq: '110.90', hasIls: true, offsetEastM: -136, offsetNorthM: -1930, reciprocalId: '26L' },
+    ],
   },
   {
     icao: 'LOWI',
@@ -459,12 +516,61 @@ export const AIRPORTS: Airport[] = [
     runwayName: '26',
     runwayLengthM: 2000,
     ilsFreq: '111.10',
+    runways: [
+      { id: '26', headingDeg: 259, lengthM: 2000, widthM: 45, ilsFreq: '111.10', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '08' },
+      { id: '08', headingDeg: 79, lengthM: 2000, widthM: 45, ilsFreq: '109.70', hasIls: true, offsetEastM: 0, offsetNorthM: 0, reciprocalId: '26' },
+    ],
   },
 ];
 
 export const AIRPORT_MAP: Record<string, Airport> = Object.fromEntries(
   AIRPORTS.map((a) => [a.icao, a]),
 );
+
+export function resolveAirportWithRunway(airport: Airport, runwayId?: string): Airport {
+  const chosen =
+    (runwayId ? airport.runways.find((r) => r.id === runwayId) : undefined) ??
+    airport.runways.find((r) => r.id === airport.runwayName) ??
+    airport.runways[0];
+  if (!chosen) return airport;
+  return {
+    ...airport,
+    runwayName: chosen.id,
+    runwayHeadingDeg: chosen.headingDeg,
+    runwayLengthM: chosen.lengthM,
+    ilsFreq: chosen.ilsFreq,
+    activeRunwayOffsetEastM: chosen.offsetEastM ?? 0,
+    activeRunwayOffsetNorthM: chosen.offsetNorthM ?? 0,
+    activeRunwayWidthM: chosen.widthM ?? 52,
+  };
+}
+
+export interface PhysicalRunwayStrip {
+  primary: AirportRunway;
+  reciprocal?: AirportRunway;
+  offsetEastM: number;
+  offsetNorthM: number;
+  widthM: number;
+}
+
+export function getPhysicalRunwayStrips(airport: Airport): PhysicalRunwayStrip[] {
+  const seen = new Set<string>();
+  const strips: PhysicalRunwayStrip[] = [];
+  for (const r of airport.runways) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    const rec = r.reciprocalId ? airport.runways.find((x) => x.id === r.reciprocalId) : undefined;
+    if (rec) seen.add(rec.id);
+    strips.push({
+      primary: r,
+      reciprocal: rec,
+      offsetEastM: r.offsetEastM ?? 0,
+      offsetNorthM: r.offsetNorthM ?? 0,
+      widthM: Math.max(45, r.widthM ?? 52),
+    });
+  }
+  return strips;
+}
 
 export const FLIGHT_SCHEDULES: FlightSchedule[] = [
   {

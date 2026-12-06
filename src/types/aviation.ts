@@ -21,6 +21,7 @@ export enum WeatherPreset {
   FOG = 'FOG',
   SUNSET = 'SUNSET',
   NIGHT = 'NIGHT',
+  CUSTOM = 'CUSTOM',
 }
 
 export enum FlightPhaseStart {
@@ -104,6 +105,20 @@ export interface AircraftSpec {
   liveries: AircraftLivery[];
 }
 
+export interface AirportRunway {
+  id: string;
+  headingDeg: number;
+  lengthM: number;
+  widthM?: number;
+  ilsFreq: string;
+  hasIls?: boolean;
+  /** Lateral/longitudinal centerline center offset in meters relative to airport reference point */
+  offsetEastM?: number;
+  offsetNorthM?: number;
+  /** Opposite runway designator sharing the same physical pavement strip */
+  reciprocalId?: string;
+}
+
 export interface Airport {
   icao: string;
   iata: string;
@@ -117,6 +132,10 @@ export interface Airport {
   runwayName: string;
   runwayLengthM: number;
   ilsFreq: string;
+  runways: AirportRunway[];
+  activeRunwayOffsetEastM?: number;
+  activeRunwayOffsetNorthM?: number;
+  activeRunwayWidthM?: number;
 }
 
 export interface Waypoint {
@@ -133,6 +152,8 @@ export interface FlightSchedule {
   airline: string;
   departureIcao: string;
   arrivalIcao: string;
+  departureRunway?: string;
+  arrivalRunway?: string;
   recommendedAircraft: AircraftId;
   cruiseAltFt: number;
   waypoints: Waypoint[];
@@ -189,6 +210,22 @@ export type FmsPageId =
   | 'PROG'
   | 'MENU';
 
+export type EcamPageId =
+  | 'AUTO'
+  | 'ENG'
+  | 'BLEED'
+  | 'PRESS'
+  | 'ELEC'
+  | 'HYD'
+  | 'FUEL'
+  | 'APU'
+  | 'COND'
+  | 'DOOR'
+  | 'WHEEL'
+  | 'F_CTL'
+  | 'CRUISE'
+  | 'STS';
+
 export interface FmsWaypoint extends Waypoint {
   speedKts?: number;
   distanceFromPrevNm?: number;
@@ -243,6 +280,8 @@ export interface FmsState {
   // Active & Pending Flight Plan
   departureIcao: string;
   arrivalIcao: string;
+  departureRunway: string;
+  arrivalRunway: string;
   waypoints: FmsWaypoint[];
   pendingWaypoints: FmsWaypoint[] | null;
   pendingDepartureIcao: string | null;
@@ -277,13 +316,25 @@ export interface FlightState {
   mach: number;
   altitudeFt: number;
   radioAltFt: number;
-  // Aerodynamics telemetry
+  // Aerodynamics & Weight/Balance telemetry
   aoaDeg: number;
   sideslipDeg: number;
   gForce: number;
   liftKn: number;
   dragKn: number;
   thrustKn: number;
+  weightKn: number;
+  liftToDrag: number;
+  cgPctMac: number;
+  cgOffsetZM: number;
+  staticMarginPct: number;
+  pitchingMomentCm: number;
+  stabTrimDeg: number;
+  noseGearLoadPct: number;
+  vStallCurrentKts: number;
+  specificExcessPowerFpm: number;
+  wingFlexRatio: number;
+  thrustLapsePct: number;
   stallWarning: boolean;
   overspeedWarning: boolean;
   onGround: boolean;
@@ -297,7 +348,15 @@ export interface FlightState {
   flapsDetent: number; // 0, 1, 2, 3, 4 (FULL)
   flapsActual: number; // 0..1 smoothed
   gearDown: boolean;
-  gearPosition: number; // 0..1 smoothed
+  gearPosition: number; // 0..1 smoothed strut extension
+  gearDoorPosition: number; // 0..1 sequenced bay door opening
+  gearNoseCompression: number; // 0..1 nose oleo compression
+  gearLeftCompression: number; // 0..1 left main oleo compression
+  gearRightCompression: number; // 0..1 right main oleo compression
+  gearNoseSteerDeg: number; // -55..55 deg nosewheel steering angle
+  gearBogieTiltDeg: number; // deg B787 main bogie beam tilt (+rear-down airborne, level on ground)
+  gearMainWheelRadSec: number; // rad/s main wheel spin rate
+  gearNoseWheelRadSec: number; // rad/s nose wheel spin rate
   spoilersDetent: number; // 0..1 (0=RET, 0.5=HALF, 1=FULL)
   spoilersArmed: boolean;
   parkingBrake: boolean;
@@ -305,12 +364,31 @@ export interface FlightState {
   // Engines & Systems
   batteryOn: boolean;
   avionicsOn: boolean;
+  apuMasterOn: boolean;
+  apuStartSwitch: boolean;
+  apuAvail: boolean;
+  apuN1: number; // %
+  apuEgt: number; // C
+  apuGenOn: boolean;
+  apuBleedOn: boolean;
+  engBleed1On: boolean;
+  engBleed2On: boolean;
+  crossBleedOpen: boolean;
+  packsOn: boolean;
+  fuelPumpsOn: boolean;
+  eng1StarterOn: boolean;
+  eng2StarterOn: boolean;
+  eng1FuelOpen: boolean;
+  eng2FuelOpen: boolean;
   eng1Running: boolean;
   eng2Running: boolean;
   eng1N1: number; // %
   eng2N1: number; // %
+  eng1N2: number; // %
+  eng2N2: number; // %
   eng1Egt: number; // C
   eng2Egt: number; // C
+  ductPressurePsi: number;
   fuelKg: number;
   fuelFlowKgH: number;
   // Lights
@@ -354,6 +432,16 @@ export interface FlightState {
   flightTimeSec: number;
   maxAltFt: number;
   lastTouchdownFpm: number | null;
+  // ECAM Upper/Lower & Control Panel (ECP)
+  ecamPage: EcamPageId;
+  ecamAllCycling: boolean;
+  ecamAllTimerSec: number;
+  ecamUpperBrightness: number; // 0..1 (0 = OFF)
+  ecamLowerBrightness: number; // 0..1 (0 = OFF)
+  ecamEmerCancel: boolean;
+  ecamToConfigTested: boolean;
+  ecamToConfigTimerSec: number;
+  ecamClearedMsgs: string[];
   // Integrated FMS / MCDU computer state
   fms: FmsState;
 }
@@ -378,8 +466,36 @@ export type CockpitControlId =
   | 'ENG2_MASTER'
   | 'BAT_MASTER'
   | 'AVIONICS_MASTER'
+  | 'APU_MASTER'
+  | 'APU_START'
+  | 'APU_BLEED'
+  | 'CROSS_BLEED'
+  | 'PACKS_MASTER'
+  | 'FUEL_PUMPS'
+  | 'ENG1_START'
+  | 'ENG2_START'
   | 'LDG_LIGHTS'
   | 'STRB_LIGHTS'
   | 'TAXI_LIGHTS'
   | 'REV_THRUST'
-  | 'OPEN_MCDU';
+  | 'OPEN_MCDU'
+  | 'OPEN_ECAM'
+  | 'ECAM_TO_CONFIG'
+  | 'ECAM_EMER_CANC'
+  | 'ECAM_ENG'
+  | 'ECAM_BLEED'
+  | 'ECAM_PRESS'
+  | 'ECAM_ELEC'
+  | 'ECAM_HYD'
+  | 'ECAM_FUEL'
+  | 'ECAM_APU'
+  | 'ECAM_COND'
+  | 'ECAM_DOOR'
+  | 'ECAM_WHEEL'
+  | 'ECAM_F_CTL'
+  | 'ECAM_ALL'
+  | 'ECAM_STS'
+  | 'ECAM_RCL'
+  | 'ECAM_CLR'
+  | 'ECAM_UPPER_BRT'
+  | 'ECAM_LOWER_BRT';

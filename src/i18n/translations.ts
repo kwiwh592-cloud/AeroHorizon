@@ -108,8 +108,11 @@ export interface Translations {
     depAirportLabel: string;
     arrAirportLabel: string;
     cruiseAltLabel: string;
+    openAirportMapBtn: string;
+    openAirportMapHint: string;
     depRunwayLabel: string;
     arrRunwayLabel: string;
+    runwaysCount: (count: number) => string;
     distTimeLabel: string;
     minUnit: string;
     realCoordsLabel: string;
@@ -155,6 +158,40 @@ export interface Translations {
     rudderHint: string;
     mcduBtn: string;
     mcduTitle: string;
+    ecamBtn: string;
+    ecamTitle: string;
+    captureBtn: string;
+    captureTitle: string;
+    customWeatherBtn: string;
+    customWeatherTitle: string;
+    startup: {
+      guideTitle: string;
+      goOverhead: string;
+      goPedestal: string;
+      hideGuide: string;
+      showGuide: string;
+      doneBtn: string;
+      stepElec: string;
+      stepFuel: string;
+      stepApu: string;
+      stepBleed: string;
+      stepStarter: string;
+      stepFuelValve: string;
+      needBattery: string;
+      needBatteryForApu: string;
+      needApuMasterForStart: string;
+      waitApuAvail: string;
+      needBleedSource: string;
+      needApuBleed: string;
+      needCrossBleed: string;
+      needPacksOff: string;
+      needFuelPumps: string;
+      needStarterAndN2: (eng: number, n2: number) => string;
+      apuStarting: string;
+      crankingEng: (eng: number) => string;
+      ignitingEng: (eng: number) => string;
+      engAlreadyRunning: (eng: number) => string;
+    };
   };
   minimap: {
     openBtn: string;
@@ -195,6 +232,8 @@ export interface Translations {
       flightNum: string;
       dep: string;
       arr: string;
+      depRunway: string;
+      arrRunway: string;
       altn: string;
       cruiseFl: string;
       costIndex: string;
@@ -263,6 +302,124 @@ export interface Translations {
       activateApprBtn: string;
       apprActiveStatus: string;
     };
+  };
+  screenshot: {
+    modalTitle: string;
+    closeAria: string;
+    retakeBtn: string;
+    resetBtn: string;
+    copyBtn: string;
+    copiedBtn: string;
+    downloadBtn: string;
+    dragToPanHint: string;
+    aspectSection: string;
+    aspectOriginal: string;
+    adjustSection: string;
+    presetSection: string;
+    presets: {
+      original: string;
+      cinema: string;
+      vivid: string;
+      sunset: string;
+      bw: string;
+      cool: string;
+    };
+    brightness: string;
+    contrast: string;
+    saturation: string;
+    warmth: string;
+    vignette: string;
+    zoom: string;
+    rotateBtn: string;
+    flipBtn: string;
+    watermarkSection: string;
+    watermarkToggle: string;
+    watermarkOn: string;
+    watermarkOff: string;
+    watermarkPosition: string;
+    positions: {
+      'top-left': string;
+      'top-center': string;
+      'top-right': string;
+      'bottom-left': string;
+      'bottom-right': string;
+    };
+    watermarkTextLabel: string;
+    watermarkOpacity: string;
+    watermarkSize: string;
+    sizes: {
+      sm: string;
+      md: string;
+      lg: string;
+    };
+    watermarkElements: string;
+    watermarkBg: string;
+    watermarkIcon: string;
+    watermarkTitleItem: string;
+    watermarkFlight: string;
+    watermarkAlt: string;
+    watermarkSpeed: string;
+    watermarkHeading: string;
+    watermarkTime: string;
+  };
+  customWeather: {
+    modalTitle: string;
+    closeAria: string;
+    subtitle: string;
+    quickFillLabel: string;
+    quickClear: string;
+    quickCrosswind: string;
+    quickCat3Fog: string;
+    quickStorm: string;
+    quickSunset: string;
+    quickNight: string;
+    timeOfDay: string;
+    timePhaseDawn: string;
+    timePhaseDay: string;
+    timePhaseDusk: string;
+    timePhaseNight: string;
+    windSpeed: string;
+    windDir: string;
+    alignHeadwind: string;
+    setCrosswind: string;
+    cloudCover: string;
+    precipitation: string;
+    visibility: string;
+    turbulence: string;
+    temperature: string;
+    pressureQnh: string;
+    thunderstorm: string;
+    thunderstormOn: string;
+    thunderstormOff: string;
+    resetBtn: string;
+    applyCloseBtn: string;
+  };
+  airportMap: {
+    modalTitle: string;
+    closeAria: string;
+    selectDepTab: string;
+    selectArrTab: string;
+    pickingDepHint: string;
+    pickingArrHint: string;
+    swapBtn: string;
+    searchPlaceholder: string;
+    zoomIn: string;
+    zoomOut: string;
+    fitRoute: string;
+    worldView: string;
+    runwayLabel: string;
+    depRwyLabel: string;
+    arrRwyLabel: string;
+    elevLabel: string;
+    ilsLabel: string;
+    distanceLabel: string;
+    bearingLabel: string;
+    localPatternLabel: string;
+    setDepShort: string;
+    setArrShort: string;
+    confirmBtn: string;
+    cancelBtn: string;
+    noResults: string;
   };
 }
 
@@ -380,8 +537,11 @@ const VI: Translations = {
     depAirportLabel: 'Sân bay cất cánh',
     arrAirportLabel: 'Sân bay hạ cánh',
     cruiseAltLabel: 'Độ cao hành trình',
+    openAirportMapBtn: 'Mở bản đồ chọn sân bay',
+    openAirportMapHint: 'Chọn trực quan điểm đi & điểm đến trên bản đồ vệ tinh thế giới',
     depRunwayLabel: 'Đường băng cất cánh',
     arrRunwayLabel: 'Đường băng hạ cánh',
+    runwaysCount: (count) => `${count} đường băng`,
     distTimeLabel: 'Cự ly / Thời gian',
     minUnit: 'phút',
     realCoordsLabel: 'Tọa độ bản đồ thực',
@@ -398,6 +558,7 @@ const VI: Translations = {
       [WeatherPreset.FOG]: 'Sương mù',
       [WeatherPreset.SUNSET]: 'Hoàng hôn',
       [WeatherPreset.NIGHT]: 'Ban đêm',
+      [WeatherPreset.CUSTOM]: 'Tùy chỉnh',
     },
     windLabel: 'Gió',
     tempQnhLabel: 'Nhiệt độ / QNH',
@@ -417,6 +578,7 @@ const VI: Translations = {
       [WeatherPreset.FOG]: 'Sương mù',
       [WeatherPreset.SUNSET]: 'Hoàng hôn',
       [WeatherPreset.NIGHT]: 'Ban đêm',
+      [WeatherPreset.CUSTOM]: 'Tùy chỉnh',
     },
     toggleAudio: 'Bật/Tắt âm thanh',
     toggleTouch: 'Bật/Tắt điều khiển cảm ứng',
@@ -446,6 +608,41 @@ const VI: Translations = {
     rudderHint: 'Kéo trái/phải để lái Rudder — thả ra tự động về trung tâm (Q/E)',
     mcduBtn: 'FMS / MCDU',
     mcduTitle: 'Mở hệ thống quản lý bay FMS / MCDU (M)',
+    ecamBtn: 'ECAM',
+    ecamTitle: 'Mở màn hình ECAM & Bảng điều khiển ECAM',
+    captureBtn: 'Chụp ảnh',
+    captureTitle: 'Chụp ảnh màn hình & Chỉnh sửa ảnh',
+    customWeatherBtn: 'Tùy chỉnh',
+    customWeatherTitle: 'Tùy chỉnh thời tiết & Khí quyển trực tiếp',
+    startup: {
+      guideTitle: 'Quy trình khởi động động cơ',
+      goOverhead: 'Bảng Trần',
+      goPedestal: 'Bệ Ga (Fuel)',
+      hideGuide: 'Ẩn hướng dẫn',
+      showGuide: 'Quy trình nổ máy',
+      doneBtn: 'Xong',
+      stepElec: '1. Bật BAT + EXT/BUS',
+      stepFuel: '2. Bật FUEL PUMPS',
+      stepApu: '3. APU MASTER → START (≥95%)',
+      stepBleed: '4. APU BLD + X-BLD + Tắt PACKS',
+      stepStarter: '5. Bật ENG STRT (chờ N2 ≥ 18%)',
+      stepFuelValve: '6. Bệ ga: Mở FUEL CONTROL',
+      needBattery: 'Cần bật BAT MASTER trên bảng trần trước!',
+      needBatteryForApu: 'Cần bật BAT MASTER trước khi cấp nguồn cho APU.',
+      needApuMasterForStart: 'Cần bật APU MASTER trước khi nhấn APU START.',
+      waitApuAvail: 'Đã mở APU BLEED — chờ APU đạt ≥95% (AVAIL).',
+      needBleedSource: 'Chưa có khí nén: bật APU MASTER → APU START tới AVAIL.',
+      needApuBleed: 'Cần bật APU BLEED trên bảng trần để cấp khí nén.',
+      needCrossBleed: 'Cần mở van X-BLEED để dẫn khí nén qua đường ống.',
+      needPacksOff: 'Cần tắt A/C PACKS để áp suất khí nén đạt ≥ 24 PSI.',
+      needFuelPumps: 'Cần bật FUEL PUMPS trên bảng trần trước khi mở nhiên liệu!',
+      needStarterAndN2: (eng, n2) =>
+        `Cần bật ENG ${eng} START trên bảng trần và đợi N2 ≥ 18% (hiện ${n2}%) trước khi mở nhiên liệu!`,
+      apuStarting: 'Đang khởi động APU — vui lòng đợi vòng tua đạt 95% (AVAIL)...',
+      crankingEng: (eng) => `Đang quay máy khởi động ENG ${eng} — đợi N2 ≥ 18% rồi mở FUEL ở bệ ga.`,
+      ignitingEng: (eng) => `Đã mở van nhiên liệu ENG ${eng} — động cơ đang đánh lửa tăng tua!`,
+      engAlreadyRunning: (eng) => `Động cơ ${eng} đang hoạt động ổn định.`,
+    },
   },
   minimap: {
     openBtn: 'Mở bản đồ 2D',
@@ -486,6 +683,8 @@ const VI: Translations = {
       flightNum: 'Số hiệu chuyến bay',
       dep: 'Sân bay đi',
       arr: 'Sân bay đến',
+      depRunway: 'Đường băng đi',
+      arrRunway: 'Đường băng đến',
       altn: 'Dự bị (ALTN)',
       cruiseFl: 'Mực bay (FL)',
       costIndex: 'Cost Index',
@@ -554,6 +753,124 @@ const VI: Translations = {
       activateApprBtn: 'Kích hoạt pha tiếp cận (APPR)',
       apprActiveStatus: 'PHA TIẾP CẬN ĐANG KÍCH HOẠT',
     },
+  },
+  screenshot: {
+    modalTitle: 'Chỉnh sửa ảnh chụp chuyến bay',
+    closeAria: 'Đóng trình chỉnh sửa ảnh',
+    retakeBtn: 'Chụp lại',
+    resetBtn: 'Đặt lại',
+    copyBtn: 'Sao chép',
+    copiedBtn: 'Đã sao chép',
+    downloadBtn: 'Tải ảnh PNG',
+    dragToPanHint: 'Kéo trên ảnh để căn khung hình',
+    aspectSection: 'Tỉ lệ khung hình',
+    aspectOriginal: 'Nguyên bản',
+    adjustSection: 'Chỉnh sửa màu & ánh sáng',
+    presetSection: 'Bộ lọc nhanh',
+    presets: {
+      original: 'Nguyên bản',
+      cinema: 'Điện ảnh',
+      vivid: 'Rực rỡ',
+      sunset: 'Hoàng hôn',
+      bw: 'Đen trắng',
+      cool: 'Trong xanh',
+    },
+    brightness: 'Độ sáng',
+    contrast: 'Tương phản',
+    saturation: 'Độ bão hòa',
+    warmth: 'Độ ấm màu',
+    vignette: 'Tối viền',
+    zoom: 'Thu phóng khung',
+    rotateBtn: 'Xoay 90°',
+    flipBtn: 'Lật ngang',
+    watermarkSection: 'Hình mờ (Watermark)',
+    watermarkToggle: 'Hiển thị hình mờ',
+    watermarkOn: 'Đang bật',
+    watermarkOff: 'Đang tắt',
+    watermarkPosition: 'Vị trí hình mờ',
+    positions: {
+      'top-left': 'Trên trái',
+      'top-center': 'Trên giữa',
+      'top-right': 'Trên phải',
+      'bottom-left': 'Dưới trái',
+      'bottom-right': 'Dưới phải',
+    },
+    watermarkTextLabel: 'Nội dung hình mờ',
+    watermarkOpacity: 'Độ rõ nét',
+    watermarkSize: 'Kích cỡ chữ',
+    sizes: {
+      sm: 'Nhỏ',
+      md: 'Vừa',
+      lg: 'Lớn',
+    },
+    watermarkElements: 'Thành phần hiển thị',
+    watermarkBg: 'Nền hộp mờ',
+    watermarkIcon: 'Biểu tượng',
+    watermarkTitleItem: 'Tiêu đề chính',
+    watermarkFlight: 'Mã chuyến bay',
+    watermarkAlt: 'Độ cao (ALT)',
+    watermarkSpeed: 'Tốc độ (IAS)',
+    watermarkHeading: 'Hướng bay (HDG)',
+    watermarkTime: 'Giờ UTC',
+  },
+  customWeather: {
+    modalTitle: 'Tùy chỉnh thời tiết & Khí quyển',
+    closeAria: 'Đóng tùy chỉnh thời tiết',
+    subtitle: 'Điều chỉnh trực tiếp bầu trời, mây, mưa, sương mù, gió và áp suất QNH',
+    quickFillLabel: 'Mẫu nhanh',
+    quickClear: 'Trời quang',
+    quickCrosswind: 'Gió cạnh 25kt',
+    quickCat3Fog: 'Sương mù CAT III',
+    quickStorm: 'Dông bão',
+    quickSunset: 'Hoàng hôn',
+    quickNight: 'Ban đêm',
+    timeOfDay: 'Thời gian trong ngày',
+    timePhaseDawn: 'Bình minh',
+    timePhaseDay: 'Ban ngày',
+    timePhaseDusk: 'Hoàng hôn',
+    timePhaseNight: 'Ban đêm',
+    windSpeed: 'Tốc độ gió',
+    windDir: 'Hướng gió',
+    alignHeadwind: 'Gió ngược RWY',
+    setCrosswind: 'Gió cạnh +90°',
+    cloudCover: 'Độ che phủ mây',
+    precipitation: 'Lượng mưa',
+    visibility: 'Tầm nhìn xa',
+    turbulence: 'Nhiễu động không khí',
+    temperature: 'Nhiệt độ ngoài trời (OAT)',
+    pressureQnh: 'Khí áp QNH',
+    thunderstorm: 'Sấm sét & Dông bão',
+    thunderstormOn: 'Bật',
+    thunderstormOff: 'Tắt',
+    resetBtn: 'Mặc định',
+    applyCloseBtn: 'Áp dụng & Đóng',
+  },
+  airportMap: {
+    modalTitle: 'Bản đồ chọn sân bay',
+    closeAria: 'Đóng bản đồ chọn sân bay',
+    selectDepTab: 'Chọn sân bay đi (DEP)',
+    selectArrTab: 'Chọn sân bay đến (ARR)',
+    pickingDepHint: 'Chạm vào sân bay trên bản đồ để chọn điểm cất cánh',
+    pickingArrHint: 'Chạm vào sân bay trên bản đồ để chọn điểm hạ cánh',
+    swapBtn: 'Đảo chiều',
+    searchPlaceholder: 'Tìm mã ICAO, IATA, thành phố...',
+    zoomIn: 'Phóng to bản đồ',
+    zoomOut: 'Thu nhỏ bản đồ',
+    fitRoute: 'Xem tuyến bay đã chọn',
+    worldView: 'Xem tất cả sân bay',
+    runwayLabel: 'Đường băng',
+    depRwyLabel: 'ĐB Cất cánh',
+    arrRwyLabel: 'ĐB Hạ cánh',
+    elevLabel: 'Cao độ',
+    ilsLabel: 'ILS',
+    distanceLabel: 'Cự ly',
+    bearingLabel: 'Hướng bay',
+    localPatternLabel: 'Bay vòng huấn luyện tại sân bay',
+    setDepShort: 'Đi',
+    setArrShort: 'Đến',
+    confirmBtn: 'Xác nhận sân bay',
+    cancelBtn: 'Hủy',
+    noResults: 'Không tìm thấy sân bay phù hợp',
   },
 };
 
@@ -671,8 +988,11 @@ const EN: Translations = {
     depAirportLabel: 'Departure Airport',
     arrAirportLabel: 'Arrival Airport',
     cruiseAltLabel: 'Cruise Altitude',
+    openAirportMapBtn: 'Open Airport Map',
+    openAirportMapHint: 'Pick departure & arrival airports visually on the world satellite map',
     depRunwayLabel: 'Departure Runway',
     arrRunwayLabel: 'Arrival Runway',
+    runwaysCount: (count) => `${count} runways`,
     distTimeLabel: 'Distance / Est. Time',
     minUnit: 'min',
     realCoordsLabel: 'Real-World Coords',
@@ -689,6 +1009,7 @@ const EN: Translations = {
       [WeatherPreset.FOG]: 'Dense Fog',
       [WeatherPreset.SUNSET]: 'Golden Sunset',
       [WeatherPreset.NIGHT]: 'Night Flight',
+      [WeatherPreset.CUSTOM]: 'Custom',
     },
     windLabel: 'Wind',
     tempQnhLabel: 'Temp / QNH',
@@ -708,6 +1029,7 @@ const EN: Translations = {
       [WeatherPreset.FOG]: 'Fog',
       [WeatherPreset.SUNSET]: 'Sunset',
       [WeatherPreset.NIGHT]: 'Night',
+      [WeatherPreset.CUSTOM]: 'Custom',
     },
     toggleAudio: 'Toggle Audio',
     toggleTouch: 'Toggle Touch Controls',
@@ -737,6 +1059,41 @@ const EN: Translations = {
     rudderHint: 'Drag left/right for Rudder — auto-centers on release (Q/E)',
     mcduBtn: 'FMS / MCDU',
     mcduTitle: 'Open Flight Management System MCDU / FMC (M)',
+    ecamBtn: 'ECAM',
+    ecamTitle: 'Open ECAM Displays & ECAM Control Panel',
+    captureBtn: 'Photo',
+    captureTitle: 'Take Screenshot & Edit Photo',
+    customWeatherBtn: 'Custom WX',
+    customWeatherTitle: 'Customize Live Weather & Atmosphere',
+    startup: {
+      guideTitle: 'Engine Startup Sequence',
+      goOverhead: 'Overhead',
+      goPedestal: 'Pedestal (Fuel)',
+      hideGuide: 'Hide Guide',
+      showGuide: 'Start Checklist',
+      doneBtn: 'Done',
+      stepElec: '1. BAT + EXT/BUS ON',
+      stepFuel: '2. FUEL PUMPS ON',
+      stepApu: '3. APU MASTER → START (≥95%)',
+      stepBleed: '4. APU BLD + X-BLD + PACKS OFF',
+      stepStarter: '5. ENG START (wait N2 ≥ 18%)',
+      stepFuelValve: '6. Pedestal: Open FUEL CONTROL',
+      needBattery: 'Turn ON BAT MASTER on the overhead panel first!',
+      needBatteryForApu: 'Turn ON BAT MASTER before powering the APU.',
+      needApuMasterForStart: 'Turn ON APU MASTER before pressing APU START.',
+      waitApuAvail: 'APU BLEED armed — wait for APU ≥95% (AVAIL).',
+      needBleedSource: 'No bleed air source: start APU (MASTER → START) to AVAIL.',
+      needApuBleed: 'Open APU BLEED on the overhead panel to pressurize duct.',
+      needCrossBleed: 'Open X-BLEED valve to cross-feed pneumatic duct air.',
+      needPacksOff: 'Turn OFF A/C PACKS so bleed duct pressure reaches ≥ 24 PSI.',
+      needFuelPumps: 'Turn ON FUEL PUMPS on the overhead panel before opening fuel!',
+      needStarterAndN2: (eng, n2) =>
+        `Engage ENG ${eng} START on overhead and wait for N2 ≥ 18% (now ${n2}%) before fuel!`,
+      apuStarting: 'APU spooling up — wait until 95% AVAIL...',
+      crankingEng: (eng) => `Cranking ENG ${eng} starter — open Pedestal FUEL once N2 ≥ 18%.`,
+      ignitingEng: (eng) => `Fuel introduced to ENG ${eng} — igniting and spooling to idle!`,
+      engAlreadyRunning: (eng) => `Engine ${eng} is already running.`,
+    },
   },
   minimap: {
     openBtn: 'Open 2D Map',
@@ -777,6 +1134,8 @@ const EN: Translations = {
       flightNum: 'Flight Number',
       dep: 'Departure',
       arr: 'Arrival',
+      depRunway: 'Dep Runway',
+      arrRunway: 'Arr Runway',
       altn: 'Alternate (ALTN)',
       cruiseFl: 'Cruise FL',
       costIndex: 'Cost Index',
@@ -845,6 +1204,124 @@ const EN: Translations = {
       activateApprBtn: 'Activate Approach Phase',
       apprActiveStatus: 'APPROACH PHASE ACTIVE',
     },
+  },
+  screenshot: {
+    modalTitle: 'Flight Photo Studio',
+    closeAria: 'Close photo editor',
+    retakeBtn: 'Retake',
+    resetBtn: 'Reset',
+    copyBtn: 'Copy Image',
+    copiedBtn: 'Copied',
+    downloadBtn: 'Download PNG',
+    dragToPanHint: 'Drag photo to adjust framing',
+    aspectSection: 'Aspect Ratio',
+    aspectOriginal: 'Original',
+    adjustSection: 'Color & Tone Adjustments',
+    presetSection: 'Filter Presets',
+    presets: {
+      original: 'Original',
+      cinema: 'Cinema',
+      vivid: 'Vivid',
+      sunset: 'Golden',
+      bw: 'B&W',
+      cool: 'Cool Sky',
+    },
+    brightness: 'Brightness',
+    contrast: 'Contrast',
+    saturation: 'Saturation',
+    warmth: 'Warmth',
+    vignette: 'Vignette',
+    zoom: 'Crop Zoom',
+    rotateBtn: 'Rotate 90°',
+    flipBtn: 'Flip H',
+    watermarkSection: 'Watermark',
+    watermarkToggle: 'Show Watermark',
+    watermarkOn: 'Enabled',
+    watermarkOff: 'Disabled',
+    watermarkPosition: 'Watermark Position',
+    positions: {
+      'top-left': 'Top Left',
+      'top-center': 'Top Center',
+      'top-right': 'Top Right',
+      'bottom-left': 'Bottom Left',
+      'bottom-right': 'Bottom Right',
+    },
+    watermarkTextLabel: 'Watermark Text',
+    watermarkOpacity: 'Opacity',
+    watermarkSize: 'Text Size',
+    sizes: {
+      sm: 'Small',
+      md: 'Medium',
+      lg: 'Large',
+    },
+    watermarkElements: 'Watermark Elements',
+    watermarkBg: 'Background Card',
+    watermarkIcon: 'Logo Icon',
+    watermarkTitleItem: 'Title Line',
+    watermarkFlight: 'Flight Code',
+    watermarkAlt: 'Altitude (ALT)',
+    watermarkSpeed: 'Speed (IAS)',
+    watermarkHeading: 'Heading (HDG)',
+    watermarkTime: 'UTC Time',
+  },
+  customWeather: {
+    modalTitle: 'Custom Weather & Atmosphere',
+    closeAria: 'Close custom weather editor',
+    subtitle: 'Adjust sky time, clouds, rain, visibility, wind, turbulence, and QNH live',
+    quickFillLabel: 'Quick Templates',
+    quickClear: 'Clear Sky',
+    quickCrosswind: '25kt Crosswind',
+    quickCat3Fog: 'CAT III Fog',
+    quickStorm: 'Thunderstorm',
+    quickSunset: 'Sunset',
+    quickNight: 'Night',
+    timeOfDay: 'Time of Day',
+    timePhaseDawn: 'Dawn',
+    timePhaseDay: 'Day',
+    timePhaseDusk: 'Sunset',
+    timePhaseNight: 'Night',
+    windSpeed: 'Wind Speed',
+    windDir: 'Wind Direction',
+    alignHeadwind: 'RWY Headwind',
+    setCrosswind: 'Crosswind +90°',
+    cloudCover: 'Cloud Cover',
+    precipitation: 'Precipitation',
+    visibility: 'Visibility',
+    turbulence: 'Turbulence',
+    temperature: 'Outside Air Temp',
+    pressureQnh: 'Altimeter QNH',
+    thunderstorm: 'Lightning & Storm',
+    thunderstormOn: 'Active',
+    thunderstormOff: 'Off',
+    resetBtn: 'Reset',
+    applyCloseBtn: 'Apply & Close',
+  },
+  airportMap: {
+    modalTitle: 'Select Airport on Map',
+    closeAria: 'Close airport map',
+    selectDepTab: 'Pick Departure (DEP)',
+    selectArrTab: 'Pick Arrival (ARR)',
+    pickingDepHint: 'Click any airport pin on the map to set departure',
+    pickingArrHint: 'Click any airport pin on the map to set arrival',
+    swapBtn: 'Swap',
+    searchPlaceholder: 'Search ICAO, IATA, or city...',
+    zoomIn: 'Zoom in map',
+    zoomOut: 'Zoom out map',
+    fitRoute: 'Fit selected route',
+    worldView: 'Show all airports',
+    runwayLabel: 'RWY',
+    depRwyLabel: 'Dep RWY',
+    arrRwyLabel: 'Arr RWY',
+    elevLabel: 'Elev',
+    ilsLabel: 'ILS',
+    distanceLabel: 'Distance',
+    bearingLabel: 'Bearing',
+    localPatternLabel: 'Local airport circuit',
+    setDepShort: 'DEP',
+    setArrShort: 'ARR',
+    confirmBtn: 'Confirm Airports',
+    cancelBtn: 'Cancel',
+    noResults: 'No matching airports found',
   },
 };
 

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { WeatherData } from '../types/aviation';
+import { createCelestialSky } from './CelestialSkySystem';
 
 export interface WeatherVisualsHandle {
   update: (
@@ -10,6 +11,7 @@ export interface WeatherVisualsHandle {
     dt: number,
     elapsed: number,
   ) => void;
+  getNightFactor: () => number;
   dispose: () => void;
 }
 
@@ -17,13 +19,17 @@ export function createWeatherVisuals(
   scene: THREE.Scene,
   isSoftwareGl: boolean,
   cloudDensity: 'high' | 'low',
+  shadowMapSize = 2048,
 ): WeatherVisualsHandle {
-  // 3-Point / Outdoor Daylight Rig
+  // 0. Celestial Sky Dome, Sun, Moon & Starfield
+  const celestialSky = createCelestialSky(scene, isSoftwareGl);
+
+  // 3-Point / Outdoor Daylight & Moonlight Rig
   const sunLight = new THREE.DirectionalLight(0xfff4e0, 2.2);
   sunLight.position.set(120, 180, 90);
   sunLight.castShadow = !isSoftwareGl;
-  sunLight.shadow.mapSize.width = 2048;
-  sunLight.shadow.mapSize.height = 2048;
+  sunLight.shadow.mapSize.width = shadowMapSize;
+  sunLight.shadow.mapSize.height = shadowMapSize;
   sunLight.shadow.camera.near = 10;
   sunLight.shadow.camera.far = 450;
   const d = 65;
@@ -98,11 +104,22 @@ export function createWeatherVisuals(
   scene.add(rainPoints);
 
   const dummy = new THREE.Object3D();
-  const skyDay = new THREE.Color(0x88bde8);
-  const skyOvercast = new THREE.Color(0x64748b);
-  const skySunset = new THREE.Color(0xd97757);
-  const skyNight = new THREE.Color(0x09111f);
-  const targetSky = new THREE.Color();
+  const _dayLightCol = new THREE.Color(0xfff5e4);
+  const _goldenLightCol = new THREE.Color(0xfdba74);
+  const _moonLightCol = new THREE.Color(0x88b4f7);
+  const _hemiDaySky = new THREE.Color(0x87ceeb);
+  const _hemiGoldenSky = new THREE.Color(0xfb923c);
+  const _hemiNightSky = new THREE.Color(0x0b1426);
+  const _hemiDayGround = new THREE.Color(0x3f4e3a);
+  const _hemiGoldenGround = new THREE.Color(0x334155);
+  const _hemiNightGround = new THREE.Color(0x020408);
+  const _cloudDayCol = new THREE.Color(0xf8fafc);
+  const _cloudRainCol = new THREE.Color(0x94a3b8);
+  const _cloudGoldenCol = new THREE.Color(0xfed7aa);
+  const _cloudNightCol = new THREE.Color(0x090f1c);
+  const _rimDayCol = new THREE.Color(0xbae6fd);
+  const _rimGoldenCol = new THREE.Color(0xfdba74);
+  const _rimNightCol = new THREE.Color(0x1e293b);
 
   const update = (
     weather: WeatherData,
@@ -112,22 +129,10 @@ export function createWeatherVisuals(
     dt: number,
     elapsed: number,
   ) => {
-    const hr = weather.timeOfDayHours;
-    // Sun elevation factor: midday 12 -> +1, dawn/dusk 6/18 -> 0, night -> -1
-    const sunPhase = Math.cos(((hr - 12) / 12) * Math.PI);
-    const isSunset = hr >= 16.5 && hr <= 19.0 || hr >= 5.2 && hr <= 7.2;
-    const isNight = sunPhase < -0.15;
+    celestialSky.update(weather, aircraftX, aircraftY, aircraftZ, elapsed);
 
-    // Sky & Fog Color blending
-    if (isNight) {
-      targetSky.copy(skyNight);
-    } else if (isSunset) {
-      targetSky.copy(skyDay).lerp(skySunset, 0.72);
-    } else {
-      targetSky.copy(skyDay);
-    }
+    const { sunDir, moonDir, dayFactor, goldenFactor, nightFactor } = celestialSky;
     const overcastMix = THREE.MathUtils.clamp((weather.cloudCoverPct - 35) / 65, 0, 0.85);
-    targetSky.lerp(skyOvercast, overcastMix);
 
     // Thunderstorm lightning flash
     let lightningFlash = 0;
@@ -135,48 +140,84 @@ export function createWeatherVisuals(
       lightningFlash = 1.6;
     }
 
-    bgColor.copy(targetSky);
-    if (lightningFlash > 0) bgColor.offsetHSL(0, 0, 0.35);
+    // Match background & fog cleanly to atmospheric horizon color
+    bgColor.copy(celestialSky.horizonColor);
     fog.color.copy(bgColor);
 
     // Visibility-driven fog density
     const visMeters = Math.max(850, weather.visibilityKm * 1000);
     fog.density = 1.9 / visMeters;
 
-    // Sun position follows aircraft for tight crisp shadows
-    const sunElev = Math.max(0.18, sunPhase * 0.9 + 0.25);
+    // Attenuate RoomEnvironment IBL intensity smoothly at night so unlit surfaces & shadows stay truly dark
+    const lightPresence = Math.max(dayFactor, goldenFactor * 0.62);
+    scene.environmentIntensity =
+      THREE.MathUtils.lerp(0.08, 1.0, lightPresence) + (lightningFlash > 0 ? 0.35 : 0);
+
+    // Key light follows Sun by day/twilight and smoothly shifts to Moon at night
+    const useMoonKey = celestialSky.sunElev < -0.04 && celestialSky.moonElev > 0.02;
+    const keyDir = useMoonKey ? moonDir : sunDir;
+    const clampedKeyY = Math.max(0.18, keyDir.y);
+    const rawHoriz = Math.hypot(keyDir.x, keyDir.z);
+    const keyHorizScale =
+      rawHoriz > 0.001 ? Math.sqrt(Math.max(0, 1 - clampedKeyY * clampedKeyY)) / rawHoriz : 0;
+    const lightDist = 210;
     sunLight.position.set(
-      aircraftX + 110,
-      aircraftY + sunElev * 160,
-      aircraftZ + 80,
+      aircraftX + keyDir.x * keyHorizScale * lightDist,
+      aircraftY + clampedKeyY * lightDist,
+      aircraftZ + keyDir.z * keyHorizScale * lightDist,
     );
     sunLight.target.position.set(aircraftX, aircraftY, aircraftZ);
     sunLight.target.updateMatrixWorld();
 
-    if (isNight) {
-      sunLight.intensity = 0.38 + lightningFlash;
-      sunLight.color.setHex(0x93c5fd);
-      hemiLight.intensity = 0.42;
-      hemiLight.color.setHex(0x1e293b);
-      hemiLight.groundColor.setHex(0x090d16);
-    } else if (isSunset) {
-      sunLight.intensity = 1.85 + lightningFlash;
-      sunLight.color.setHex(0xfdba74);
-      hemiLight.intensity = 0.75;
-      hemiLight.color.setHex(0xfb923c);
-      hemiLight.groundColor.setHex(0x334155);
-    } else {
-      sunLight.intensity = (2.3 - overcastMix * 1.1) + lightningFlash;
-      sunLight.color.setHex(0xfff5e4);
-      hemiLight.intensity = 0.92;
-      hemiLight.color.setHex(0x87ceeb);
-      hemiLight.groundColor.setHex(0x3f4e3a);
-    }
+    // Rim light opposite key body
+    rimLight.position.set(
+      aircraftX - keyDir.x * 130,
+      aircraftY + 55,
+      aircraftZ - keyDir.z * 130,
+    );
+
+    // Smooth light colors & intensities across 24h cycle (deep nocturnal shadow contrast)
+    sunLight.color
+      .copy(_moonLightCol)
+      .lerp(_dayLightCol, dayFactor)
+      .lerp(_goldenLightCol, goldenFactor * 0.85);
+    const baseDayIntensity = 2.3 - overcastMix * 1.1;
+    const moonBoost = useMoonKey ? 0.25 - overcastMix * 0.14 : 0.09;
+    sunLight.intensity =
+      THREE.MathUtils.lerp(moonBoost, baseDayIntensity, Math.max(dayFactor, goldenFactor * 0.72)) +
+      lightningFlash;
+
+    hemiLight.color
+      .copy(_hemiNightSky)
+      .lerp(_hemiDaySky, dayFactor)
+      .lerp(_hemiGoldenSky, goldenFactor * 0.65);
+    hemiLight.groundColor
+      .copy(_hemiNightGround)
+      .lerp(_hemiDayGround, dayFactor)
+      .lerp(_hemiGoldenGround, goldenFactor * 0.55);
+    hemiLight.intensity =
+      THREE.MathUtils.lerp(0.14, 0.92, Math.max(dayFactor, goldenFactor * 0.75)) +
+      lightningFlash * 0.25;
+
+    rimLight.color
+      .copy(_rimNightCol)
+      .lerp(_rimDayCol, dayFactor)
+      .lerp(_rimGoldenCol, goldenFactor * 0.7);
+    rimLight.intensity =
+      THREE.MathUtils.lerp(0.08, 0.55, Math.max(dayFactor, goldenFactor * 0.7)) +
+      lightningFlash * 0.35;
 
     // Clouds positioned around aircraft at cloud base (~1400m - 2200m)
     const activeClouds = Math.round((weather.cloudCoverPct / 100) * puffCount);
     const cloudBaseY = weather.visibilityKm < 3 ? 450 : 1450;
-    puffMat.color.setHex(isNight ? 0x1e293b : isSunset ? 0xfed7aa : weather.precipitationMm > 2 ? 0x94a3b8 : 0xf8fafc);
+
+    puffMat.color
+      .copy(_cloudNightCol)
+      .lerp(weather.precipitationMm > 2 ? _cloudRainCol : _cloudDayCol, dayFactor)
+      .lerp(_cloudGoldenCol, goldenFactor * (1 - overcastMix * 0.65));
+    if (nightFactor > 0.7 && lightningFlash > 0) {
+      puffMat.color.offsetHSL(0, 0, 0.2);
+    }
 
     for (let i = 0; i < puffCount; i++) {
       if (i < activeClouds) {
@@ -207,12 +248,15 @@ export function createWeatherVisuals(
     }
   };
 
+  const getNightFactor = () => celestialSky.nightFactor;
+
   const dispose = () => {
+    celestialSky.dispose();
     puffGeo.dispose();
     puffMat.dispose();
     rainGeo.dispose();
     rainMat.dispose();
   };
 
-  return { update, dispose };
+  return { update, getNightFactor, dispose };
 }

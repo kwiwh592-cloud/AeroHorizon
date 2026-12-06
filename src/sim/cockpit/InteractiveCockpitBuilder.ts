@@ -52,6 +52,7 @@ export function buildInteractiveCockpit(
   const group = new THREE.Group();
   const isBoeing = aircraft.cockpitType === 'boeing_yoke';
   const isB787 = aircraft.id === AircraftId.B787;
+  const isAirbus = aircraft.id === AircraftId.A320 || aircraft.id === AircraftId.A321;
   const origin = getCockpitOrigin(aircraft);
   const sw = origin.scaleW;
 
@@ -151,6 +152,8 @@ export function buildInteractiveCockpit(
   const standbyMat = new THREE.MeshBasicMaterial({ map: avionics.standbyTexture });
   const ndMat = new THREE.MeshBasicMaterial({ map: avionics.ndTexture });
   const ecamMat = new THREE.MeshBasicMaterial({ map: avionics.ecamTexture });
+  const ecamLowerMat = new THREE.MeshBasicMaterial({ map: avionics.ecamLowerTexture });
+  const ecpMat = new THREE.MeshBasicMaterial({ map: avionics.ecpTexture });
   const fcuMat = new THREE.MeshBasicMaterial({ map: avionics.fcuTexture });
   const mcduMat = new THREE.MeshBasicMaterial({ map: avionics.mcduTexture });
   const efbMat = new THREE.MeshBasicMaterial({ map: avionics.efbTexture });
@@ -205,6 +208,42 @@ export function buildInteractiveCockpit(
     return btn;
   };
 
+  const mountOverheadSwitches = (overheadGroup: THREE.Group, btnY: number) => {
+    const planeW = 1.12 * sw;
+    const planeD = 0.88;
+    const placeOv = (
+      cx: number,
+      cy: number,
+      id: CockpitControlId,
+      label: string,
+      w = 0.064,
+      d = 0.042,
+    ) => {
+      const lx = (cx / 512 - 0.5) * planeW;
+      const lz = (0.5 - cy / 512) * planeD;
+      makePushButton(id, label, overheadGroup, lx, btnY, lz, w * sw, 0.024, d);
+    };
+
+    // Row 1: Electrical | APU | Fuel Pumps
+    placeOv(54, 84, 'BAT_MASTER', 'BAT MASTER');
+    placeOv(124, 84, 'AVIONICS_MASTER', 'EXT PWR / AVIONICS BUS');
+    placeOv(218, 84, 'APU_MASTER', 'APU MASTER SW');
+    placeOv(296, 84, 'APU_START', 'APU START');
+    placeOv(424, 84, 'FUEL_PUMPS', 'FUEL PUMPS (L / C / R)', 0.078, 0.042);
+
+    // Row 2: Pneumatic / Bleed Air | Engine Start Switches
+    placeOv(56, 266, 'APU_BLEED', 'APU BLEED VALVE');
+    placeOv(132, 266, 'CROSS_BLEED', 'X-BLEED / ISOL VALVE');
+    placeOv(208, 266, 'PACKS_MASTER', 'AIR COND PACKS 1+2');
+    placeOv(324, 266, 'ENG1_START', 'ENG 1 STARTER (GND / START)', 0.072, 0.044);
+    placeOv(436, 266, 'ENG2_START', 'ENG 2 STARTER (GND / START)', 0.072, 0.044);
+
+    // Row 3: Exterior Lights
+    placeOv(292, 422, 'LDG_LIGHTS', 'LANDING LIGHTS');
+    placeOv(372, 422, 'STRB_LIGHTS', 'STROBE LIGHTS');
+    placeOv(452, 422, 'TAXI_LIGHTS', 'TAXI LIGHTS');
+  };
+
   // Animated Control References
   const leftPedals: THREE.Mesh[] = [];
   const rightPedals: THREE.Mesh[] = [];
@@ -216,7 +255,7 @@ export function buildInteractiveCockpit(
   let spoilerPivot = new THREE.Group();
   let gearPivot = new THREE.Group();
 
-  const seatOffsetX = isB787 ? 0.49 * sw : 0.465 * sw;
+  const seatOffsetX = isB787 ? 0.49 * sw : 0.485 * sw;
 
   if (isB787) {
     // =========================================================================
@@ -410,24 +449,19 @@ export function buildInteractiveCockpit(
     overheadFace.position.set(0, -0.036, 0);
     overheadGroup.add(overheadFace);
 
-    // 3D Silver Rotary Knobs on Overhead Panel (Wiper / Air Cond / Pack selectors)
+    // 3D Silver Rotary Knobs on Overhead Panel outer trim
     for (const [kx, kz] of [
-      [-0.36 * sw, -0.12],
-      [0.34 * sw, -0.1],
-      [-0.12 * sw, 0.04],
-      [0.14 * sw, 0.04],
-      [0.36 * sw, 0.14],
+      [-0.48 * sw, -0.32],
+      [0.48 * sw, -0.32],
+      [-0.48 * sw, 0.34],
+      [0.48 * sw, 0.34],
     ]) {
-      const ovKnob = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.017, 0.022, 12), metalKnobMat);
-      ovKnob.position.set(kx, -0.046, kz);
+      const ovKnob = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.02, 12), metalKnobMat);
+      ovKnob.position.set(kx, -0.044, kz);
       overheadGroup.add(ovKnob);
     }
 
-    makePushButton('BAT_MASTER', 'BAT MASTER', overheadGroup, -0.34 * sw, -0.045, 0.02, 0.068, 0.026, 0.048);
-    makePushButton('AVIONICS_MASTER', 'EXT PWR / AVIONICS', overheadGroup, -0.2 * sw, -0.045, 0.02, 0.072, 0.026, 0.048);
-    makePushButton('LDG_LIGHTS', 'LANDING LIGHTS', overheadGroup, 0.06 * sw, -0.045, 0.28, 0.072, 0.026, 0.048);
-    makePushButton('STRB_LIGHTS', 'STROBE LIGHTS', overheadGroup, 0.19 * sw, -0.045, 0.28, 0.072, 0.026, 0.048);
-    makePushButton('TAXI_LIGHTS', 'TAXI LIGHTS', overheadGroup, 0.32 * sw, -0.045, 0.28, 0.072, 0.026, 0.048);
+    mountOverheadSwitches(overheadGroup, -0.045);
 
     // 6. Dual Curved-Bottom Rose-Tinted Boeing 787 HUD Optical Combiners (Captain + FO)
     const hudShape = new THREE.Shape();
@@ -810,37 +844,37 @@ export function buildInteractiveCockpit(
     }
 
     const mainPanelGroup = new THREE.Group();
-    mainPanelGroup.position.set(0, -0.055, -0.76);
+    mainPanelGroup.position.set(0, -0.025, -0.76);
     mainPanelGroup.rotation.x = -0.17;
     group.add(mainPanelGroup);
 
-    const mipBase = new THREE.Mesh(new THREE.BoxGeometry(2.04 * sw, 0.48, 0.24), panelMat);
+    const mipBase = new THREE.Mesh(new THREE.BoxGeometry(2.08 * sw, 0.48, 0.24), panelMat);
     mainPanelGroup.add(mipBase);
 
     if (!isBoeing) {
       for (const side of [-1, 1]) {
         const tray = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.025, 0.24), darkHousingMat);
-        tray.position.set(side * 0.48, -0.21, 0.15);
+        tray.position.set(side * 0.485, -0.21, 0.15);
         mainPanelGroup.add(tray);
       }
     }
 
-    const glareshield = new THREE.Mesh(new THREE.BoxGeometry(2.08 * sw, 0.15, 0.36), darkHousingMat);
-    glareshield.position.set(0, 0.315, 0.04);
+    const glareshield = new THREE.Mesh(new THREE.BoxGeometry(2.08 * sw, 0.135, 0.32), darkHousingMat);
+    glareshield.position.set(0, 0.302, 0.02);
     mainPanelGroup.add(glareshield);
 
-    const visorLip = new THREE.Mesh(new THREE.BoxGeometry(2.1 * sw, 0.03, 0.42), bezelMat);
-    visorLip.position.set(0, 0.385, 0.08);
+    const visorLip = new THREE.Mesh(new THREE.BoxGeometry(2.1 * sw, 0.026, 0.36), bezelMat);
+    visorLip.position.set(0, 0.365, 0.05);
     mainPanelGroup.add(visorLip);
 
     const fcuLcdPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.76, 0.068), fcuMat);
-    fcuLcdPanel.position.set(0, 0.34, 0.223);
+    fcuLcdPanel.position.set(0, 0.328, 0.183);
     mainPanelGroup.add(fcuLcdPanel);
 
     for (const kx of [-0.28, -0.11, 0.11, 0.28]) {
       const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.024, 14), metalKnobMat);
       knob.rotation.x = Math.PI / 2;
-      knob.position.set(kx, 0.265, 0.225);
+      knob.position.set(kx, 0.26, 0.195);
       mainPanelGroup.add(knob);
     }
 
@@ -873,53 +907,66 @@ export function buildInteractiveCockpit(
     overheadGroup.rotation.x = -0.38;
     group.add(overheadGroup);
 
-    const overheadPanel = new THREE.Mesh(new THREE.BoxGeometry(1.18 * sw, 0.08, 0.88), panelMat);
+    const overheadPanel = new THREE.Mesh(new THREE.BoxGeometry(1.18 * sw, 0.08, 0.92), panelMat);
     overheadGroup.add(overheadPanel);
 
-    for (const ox of [-0.36 * sw, 0, 0.36 * sw]) {
-      const bayDivider = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.085, 0.82), bezelMat);
-      bayDivider.position.set(ox, -0.005, 0);
+    const overheadFace = new THREE.Mesh(new THREE.PlaneGeometry(1.12 * sw, 0.88), overheadMat);
+    overheadFace.rotation.x = Math.PI / 2;
+    overheadFace.position.set(0, -0.041, 0);
+    overheadGroup.add(overheadFace);
+
+    for (const ox of [-0.56 * sw, 0.56 * sw]) {
+      const bayDivider = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.082, 0.9), bezelMat);
+      bayDivider.position.set(ox, -0.002, 0);
       overheadGroup.add(bayDivider);
     }
 
     const pedestalGroup = new THREE.Group();
-    pedestalGroup.position.set(0, -0.34, -0.22);
+    pedestalGroup.position.set(0, -0.405, -0.18);
     group.add(pedestalGroup);
 
-    const pedestalBody = new THREE.Mesh(new THREE.BoxGeometry(0.54 * sw, 0.34, 0.9), panelMat);
+    const pedestalBody = new THREE.Mesh(new THREE.BoxGeometry(0.56 * sw, 0.34, 0.94), panelMat);
     pedestalGroup.add(pedestalBody);
 
     const flapTrack = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.025, 0.2), bezelMat);
-    flapTrack.position.set(0.15, 0.172, -0.05);
+    flapTrack.position.set(0.16, 0.172, -0.05);
     pedestalGroup.add(flapTrack);
 
-    const radioBezel = new THREE.Mesh(new THREE.BoxGeometry(0.44 * sw, 0.02, 0.2), bezelMat);
-    radioBezel.position.set(0, 0.172, 0.34);
+    const radioBezel = new THREE.Mesh(new THREE.BoxGeometry(0.46 * sw, 0.02, 0.2), bezelMat);
+    radioBezel.position.set(0, 0.172, 0.35);
     pedestalGroup.add(radioBezel);
 
     const mountDisplay = (x: number, y: number, w: number, h: number, mat: THREE.Material) => {
-      const bezel = new THREE.Mesh(new THREE.BoxGeometry(w + 0.026, h + 0.026, 0.02), bezelMat);
+      const bezel = new THREE.Mesh(new THREE.BoxGeometry(w + 0.022, h + 0.022, 0.02), bezelMat);
       bezel.position.set(x, y, 0.12);
       const screen = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
       screen.position.set(x, y, 0.132);
       mainPanelGroup.add(bezel, screen);
+      return screen;
     };
 
-    // Symmetrical Captain (-0.465) & First Officer (+0.465) PFD/ND + Center ECAM/EICAS + Standby ISFD
-    mountDisplay(-0.6, 0.055, 0.245, 0.245, pfdMat);
-    mountDisplay(-0.325, 0.055, 0.245, 0.245, ndMat);
-    mountDisplay(0.015, 0.06, 0.22, 0.235, ecamMat);
-    mountDisplay(0.325, 0.055, 0.245, 0.245, ndMat);
-    mountDisplay(0.6, 0.055, 0.245, 0.245, pfdMat);
+    // Symmetrical Captain (-0.64 / -0.375) & First Officer (+0.375 / +0.64) PFD/ND + Spacious Center Bay (Standby | ECAMs | Gear)
+    mountDisplay(-0.64, 0.055, 0.23, 0.23, pfdMat);
+    mountDisplay(-0.375, 0.055, 0.23, 0.23, ndMat);
+    if (isAirbus) {
+      const upperEcamScreen = mountDisplay(0.0, 0.132, 0.188, 0.188, ecamMat);
+      const lowerEcamScreen = mountDisplay(0.0, -0.082, 0.188, 0.188, ecamLowerMat);
+      registerControl('OPEN_ECAM', 'LOWER ECAM / ECP PANEL', lowerEcamScreen, 'button');
+      registerControl('OPEN_ECAM', 'UPPER ECAM / ECP PANEL', upperEcamScreen, 'button');
+    } else {
+      mountDisplay(0.0, 0.06, 0.205, 0.215, ecamMat);
+    }
+    mountDisplay(0.375, 0.055, 0.23, 0.23, ndMat);
+    mountDisplay(0.64, 0.055, 0.23, 0.23, pfdMat);
 
-    const standbyBezel = new THREE.Mesh(new THREE.BoxGeometry(0.084, 0.084, 0.024), bezelMat);
-    standbyBezel.position.set(-0.152, 0.13, 0.122);
-    const standbyFace = new THREE.Mesh(new THREE.PlaneGeometry(0.068, 0.068), standbyMat);
-    standbyFace.position.set(-0.152, 0.13, 0.135);
+    const standbyBezel = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.082, 0.024), bezelMat);
+    standbyBezel.position.set(-0.172, 0.135, 0.122);
+    const standbyFace = new THREE.Mesh(new THREE.PlaneGeometry(0.066, 0.066), standbyMat);
+    standbyFace.position.set(-0.172, 0.135, 0.135);
     mainPanelGroup.add(standbyBezel, standbyFace);
 
     const clockBezel = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.072, 0.024), bezelMat);
-    clockBezel.position.set(-0.152, 0.025, 0.122);
+    clockBezel.position.set(-0.172, 0.025, 0.122);
     mainPanelGroup.add(clockBezel);
 
     for (const side of [-1, 1]) {
@@ -954,19 +1001,19 @@ export function buildInteractiveCockpit(
       controlPivots.push(pivot);
     }
 
-    makePushButton('AP_FD', 'Flight Director (FD)', mainPanelGroup, -0.34, 0.292, 0.21, 0.048, 0.034);
-    makePushButton('A_THR', 'A/THR (Auto-Throttle)', mainPanelGroup, -0.27, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_LNAV', 'LNAV (Managed Route)', mainPanelGroup, -0.2, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_HDG', 'HDG HOLD', mainPanelGroup, -0.13, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_MASTER', isBoeing ? 'AP CMD MASTER' : 'AP1 MASTER', mainPanelGroup, -0.04, 0.305, 0.21, 0.062, 0.042);
-    makePushButton('AP_VNAV', 'VNAV (Profile)', mainPanelGroup, 0.05, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_FLC', isBoeing ? 'FLCH / SPD' : 'FLC / OP CLB', mainPanelGroup, 0.12, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_ALT', 'ALT HOLD', mainPanelGroup, 0.19, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_VS', 'V/S HOLD', mainPanelGroup, 0.26, 0.292, 0.21, 0.052, 0.034);
-    makePushButton('AP_APP', 'APP / ILS CAT III', mainPanelGroup, 0.33, 0.292, 0.21, 0.056, 0.034);
+    makePushButton('AP_FD', 'Flight Director (FD)', mainPanelGroup, -0.34, 0.282, 0.18, 0.048, 0.034);
+    makePushButton('A_THR', 'A/THR (Auto-Throttle)', mainPanelGroup, -0.27, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_LNAV', 'LNAV (Managed Route)', mainPanelGroup, -0.2, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_HDG', 'HDG HOLD', mainPanelGroup, -0.13, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_MASTER', isBoeing ? 'AP CMD MASTER' : 'AP1 MASTER', mainPanelGroup, -0.04, 0.295, 0.18, 0.062, 0.042);
+    makePushButton('AP_VNAV', 'VNAV (Profile)', mainPanelGroup, 0.05, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_FLC', isBoeing ? 'FLCH / SPD' : 'FLC / OP CLB', mainPanelGroup, 0.12, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_ALT', 'ALT HOLD', mainPanelGroup, 0.19, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_VS', 'V/S HOLD', mainPanelGroup, 0.26, 0.282, 0.18, 0.052, 0.034);
+    makePushButton('AP_APP', 'APP / ILS CAT III', mainPanelGroup, 0.33, 0.282, 0.18, 0.056, 0.034);
 
     const gearHousing = new THREE.Group();
-    gearHousing.position.set(0.165, -0.05, 0.13);
+    gearHousing.position.set(0.175, 0.03, 0.13);
     mainPanelGroup.add(gearHousing);
 
     gearPivot = new THREE.Group();
@@ -1015,7 +1062,7 @@ export function buildInteractiveCockpit(
     makePushButton('REV_THRUST', 'Reverse Thrust Toggle', pedestalGroup, 0, 0.175, -0.19, 0.09, 0.03);
 
     spoilerPivot = new THREE.Group();
-    spoilerPivot.position.set(-0.15, 0.17, -0.05);
+    spoilerPivot.position.set(-0.16, 0.17, -0.05);
     pedestalGroup.add(spoilerPivot);
     const spArm = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.12, 10), metalKnobMat);
     spArm.position.y = 0.06;
@@ -1025,7 +1072,7 @@ export function buildInteractiveCockpit(
     registerControl('SPOILER_LEVER', 'Speedbrake / Spoilers', spoilerPivot, 'lever');
 
     flapsPivot = new THREE.Group();
-    flapsPivot.position.set(0.15, 0.17, -0.05);
+    flapsPivot.position.set(0.16, 0.17, -0.05);
     pedestalGroup.add(flapsPivot);
     const flArm = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.12, 10), metalKnobMat);
     flArm.position.y = 0.06;
@@ -1046,28 +1093,72 @@ export function buildInteractiveCockpit(
       roughness: 0.35,
     });
     // Dual Sloped Forward MCDU / FMC Units tilted TOWARD the pilots (+X rotation)
-    for (const mx of [-0.155 * sw, 0.155 * sw]) {
+    for (const mx of [-0.165 * sw, 0.165 * sw]) {
       const mcduUnit = new THREE.Group();
-      mcduUnit.position.set(mx, 0.192, -0.32);
-      mcduUnit.rotation.x = 0.26;
-      const casing = new THREE.Mesh(new THREE.BoxGeometry(0.145, 0.032, 0.19), darkHousingMat);
-      const crtFace = new THREE.Mesh(new THREE.PlaneGeometry(0.11, 0.09), mcduMat);
+      mcduUnit.position.set(mx, 0.184, -0.34);
+      mcduUnit.rotation.x = 0.24;
+      const casing = new THREE.Mesh(new THREE.BoxGeometry(0.138, 0.032, 0.19), darkHousingMat);
+      const crtFace = new THREE.Mesh(new THREE.PlaneGeometry(0.106, 0.088), mcduMat);
       crtFace.rotation.x = -Math.PI / 2;
       crtFace.position.set(0, 0.017, -0.038);
-      const keypad = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.01, 0.075), frameMat);
+      const keypad = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.01, 0.075), frameMat);
       keypad.position.set(0, 0.015, 0.046);
-      const mcduLed = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.005, 0.006), mcduFrameMat);
+      const mcduLed = new THREE.Mesh(new THREE.BoxGeometry(0.096, 0.005, 0.006), mcduFrameMat);
       mcduLed.position.set(0, 0.017, 0.01);
       mcduUnit.add(casing, crtFace, keypad, mcduLed);
       pedestalGroup.add(mcduUnit);
       registerControl('OPEN_MCDU', isBoeing ? 'FMC CDU (M)' : 'MCDU / FMS (M)', mcduUnit, 'button', mx < 0 ? mcduFrameMat : undefined);
     }
 
-    makePushButton('BAT_MASTER', 'BAT MASTER', overheadGroup, -0.32 * sw, -0.045, 0.15, 0.08, 0.04);
-    makePushButton('AVIONICS_MASTER', 'EXT PWR / AVIONICS', overheadGroup, -0.18 * sw, -0.045, 0.15, 0.09, 0.04);
-    makePushButton('LDG_LIGHTS', 'LANDING LIGHTS', overheadGroup, 0.05 * sw, -0.045, 0.25, 0.08, 0.04);
-    makePushButton('STRB_LIGHTS', 'STROBE LIGHTS', overheadGroup, 0.18 * sw, -0.045, 0.25, 0.08, 0.04);
-    makePushButton('TAXI_LIGHTS', 'TAXI LIGHTS', overheadGroup, 0.31 * sw, -0.045, 0.25, 0.08, 0.04);
+    if (isAirbus) {
+      // Center Pedestal ECAM Control Panel (ECP) between the two MCDUs (Airbus A320 / A321 only)
+      const ecpGroup = new THREE.Group();
+      ecpGroup.position.set(0, 0.184, -0.34);
+      ecpGroup.rotation.x = 0.24;
+      const ecpW = 0.144;
+      const ecpD = 0.072;
+      const ecpBase = new THREE.Mesh(new THREE.BoxGeometry(ecpW + 0.008, 0.024, ecpD + 0.008), darkHousingMat);
+      const ecpFace = new THREE.Mesh(new THREE.PlaneGeometry(ecpW, ecpD), ecpMat);
+      ecpFace.rotation.x = -Math.PI / 2;
+      ecpFace.position.set(0, 0.013, 0);
+      ecpGroup.add(ecpBase, ecpFace);
+
+      const placeEcpHit = (cx: number, cy: number, cw: number, ch: number, id: CockpitControlId, label: string) => {
+        const lx = (cx / 512 - 0.5) * ecpW;
+        const lz = (cy / 256 - 0.5) * ecpD;
+        const hit = new THREE.Mesh(
+          new THREE.BoxGeometry((cw / 512) * ecpW, 0.016, (ch / 256) * ecpD),
+          new THREE.MeshBasicMaterial({ visible: false }),
+        );
+        hit.position.set(lx, 0.018, lz);
+        ecpGroup.add(hit);
+        registerControl(id, label, hit, 'button');
+      };
+      placeEcpHit(60, 84, 60, 60, 'ECAM_UPPER_BRT', 'ECAM UPPER DISPLAY (OFF/BRT)');
+      placeEcpHit(60, 184, 60, 60, 'ECAM_LOWER_BRT', 'ECAM LOWER DISPLAY (OFF/BRT)');
+      placeEcpHit(228, 37, 60, 42, 'ECAM_TO_CONFIG', 'ECAM T.O CONFIG TEST');
+      placeEcpHit(352, 37, 60, 42, 'ECAM_EMER_CANC', 'ECAM EMER CANC');
+      placeEcpHit(161, 97, 54, 46, 'ECAM_ENG', 'ECAM ENG');
+      placeEcpHit(221, 97, 54, 46, 'ECAM_BLEED', 'ECAM BLEED');
+      placeEcpHit(281, 97, 54, 46, 'ECAM_PRESS', 'ECAM CAB PRESS');
+      placeEcpHit(341, 97, 54, 46, 'ECAM_ELEC', 'ECAM ELEC');
+      placeEcpHit(401, 97, 54, 46, 'ECAM_HYD', 'ECAM HYD');
+      placeEcpHit(461, 97, 54, 46, 'ECAM_FUEL', 'ECAM FUEL');
+      placeEcpHit(161, 153, 54, 46, 'ECAM_APU', 'ECAM APU');
+      placeEcpHit(221, 153, 54, 46, 'ECAM_COND', 'ECAM COND');
+      placeEcpHit(281, 153, 54, 46, 'ECAM_DOOR', 'ECAM DOOR/OXY');
+      placeEcpHit(341, 153, 54, 46, 'ECAM_WHEEL', 'ECAM WHEEL');
+      placeEcpHit(401, 153, 54, 46, 'ECAM_F_CTL', 'ECAM F/CTL');
+      placeEcpHit(461, 153, 54, 46, 'ECAM_ALL', 'ECAM ALL PAGES');
+      placeEcpHit(161, 211, 54, 46, 'ECAM_CLR', 'ECAM CLR');
+      placeEcpHit(281, 211, 54, 46, 'ECAM_STS', 'ECAM STATUS');
+      placeEcpHit(341, 211, 54, 46, 'ECAM_RCL', 'ECAM RCL');
+      placeEcpHit(461, 211, 54, 46, 'ECAM_CLR', 'ECAM CLR');
+
+      pedestalGroup.add(ecpGroup);
+    }
+
+    mountOverheadSwitches(overheadGroup, -0.05);
   }
 
   // Cockpit dome & warm instrument flood light
@@ -1132,6 +1223,30 @@ export function buildInteractiveCockpit(
     const pwr = state.batteryOn;
     updateLamp('BAT_MASTER', state.batteryOn, 0x38bdf8);
     updateLamp('AVIONICS_MASTER', pwr && state.avionicsOn, 0x38bdf8);
+    updateLamp('APU_MASTER', pwr && state.apuMasterOn, 0x38bdf8);
+    updateLamp(
+      'APU_START',
+      pwr && (state.apuAvail || state.apuStartSwitch),
+      state.apuAvail ? 0x22c55e : 0xf59e0b,
+    );
+    updateLamp('FUEL_PUMPS', pwr && state.fuelPumpsOn, 0x22c55e, pwr ? 0x78350f : 0x1e293b);
+    updateLamp(
+      'APU_BLEED',
+      pwr && state.apuBleedOn,
+      state.apuAvail ? 0x22c55e : 0xf59e0b,
+    );
+    updateLamp('CROSS_BLEED', pwr && state.crossBleedOpen, 0x38bdf8);
+    updateLamp('PACKS_MASTER', pwr && state.packsOn, 0x22c55e, pwr ? 0x92400e : 0x1e293b);
+    updateLamp(
+      'ENG1_START',
+      pwr && state.eng1StarterOn,
+      state.ductPressurePsi >= 24 ? 0x38bdf8 : 0xef4444,
+    );
+    updateLamp(
+      'ENG2_START',
+      pwr && state.eng2StarterOn,
+      state.ductPressurePsi >= 24 ? 0x38bdf8 : 0xef4444,
+    );
     updateLamp('AP_MASTER', pwr && state.apMaster, 0x22c55e);
     updateLamp('AP_FD', pwr && state.apFlightDirector, 0x38bdf8);
     updateLamp('A_THR', pwr && state.autoThrottle, 0x22c55e);
@@ -1142,8 +1257,18 @@ export function buildInteractiveCockpit(
     updateLamp('AP_ALT', pwr && state.apAltHold, 0x22c55e);
     updateLamp('AP_VS', pwr && state.apVsHold, 0x22c55e);
     updateLamp('AP_APP', pwr && state.apApproach, 0xe879f9);
-    updateLamp('ENG1_MASTER', state.eng1Running, 0x22c55e, 0x7f1d1d);
-    updateLamp('ENG2_MASTER', state.eng2Running, 0x22c55e, 0x7f1d1d);
+    updateLamp(
+      'ENG1_MASTER',
+      state.eng1Running || state.eng1FuelOpen,
+      state.eng1Running ? 0x22c55e : 0xf59e0b,
+      0x7f1d1d,
+    );
+    updateLamp(
+      'ENG2_MASTER',
+      state.eng2Running || state.eng2FuelOpen,
+      state.eng2Running ? 0x22c55e : 0xf59e0b,
+      0x7f1d1d,
+    );
     updateLamp('PARKING_BRAKE', state.parkingBrake, 0xf59e0b);
     updateLamp('REV_THRUST', state.reverseThrust, 0xf59e0b);
     updateLamp('LDG_LIGHTS', pwr && state.landingLights, 0xfef08a);

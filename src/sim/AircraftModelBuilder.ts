@@ -10,6 +10,12 @@ import {
   createFuselageTexture,
   createTailTexture,
 } from './AircraftLiveryPainter';
+import {
+  AircraftPhysicsRig,
+  applyAerodynamicsTo3DModel,
+  MainGearRigHandles,
+  PhysicsAnimRuntime,
+} from './AircraftPhysics3DBinding';
 
 export interface AircraftModelHandle {
   root: THREE.Group;
@@ -540,9 +546,13 @@ export function buildAircraftModel(
   rudderPivot.add(rudderMesh);
   exteriorGroup.add(rudderPivot);
 
-  // Horizontal Stabilizers & Elevators
+  // Trimmable Horizontal Stabilizers (THS) & Elevators
+  const hStabPivots: THREE.Group[] = [];
   const elevatorPivots: THREE.Group[] = [];
   for (const side of [-1, 1]) {
+    const hStabPivot = new THREE.Group();
+    hStabPivot.position.set(0, fuselageCenterY + 0.35 * tailScale, tailZ + 1.4 * tailScale);
+
     const hShape = new THREE.Shape();
     hShape.moveTo(0, -1.6 * tailScale);
     hShape.lineTo(side * 6.4 * tailScale, 1.4 * tailScale);
@@ -558,12 +568,12 @@ export function buildAircraftModel(
     });
     hGeo.rotateX(Math.PI / 2);
     const hStab = new THREE.Mesh(hGeo, wingMat);
-    hStab.position.set(0, fuselageCenterY + 0.35 * tailScale, tailZ + 1.4 * tailScale);
     hStab.rotation.z = side * 0.1;
-    exteriorGroup.add(hStab);
+    hStab.castShadow = true;
+    hStabPivot.add(hStab);
 
     const elevPivot = new THREE.Group();
-    elevPivot.position.set(side * 3.2 * tailScale, fuselageCenterY + 0.65 * tailScale, tailZ + 3.1 * tailScale);
+    elevPivot.position.set(side * 3.2 * tailScale, 0.3 * tailScale, 1.7 * tailScale);
     elevPivot.rotation.y = side * -0.35;
     const elevMesh = new THREE.Mesh(
       new THREE.BoxGeometry(5.2 * tailScale, 0.1 * tailScale, 0.85 * tailScale),
@@ -571,247 +581,531 @@ export function buildAircraftModel(
     );
     elevMesh.position.z = 0.35 * tailScale;
     elevPivot.add(elevMesh);
-    exteriorGroup.add(elevPivot);
+    hStabPivot.add(elevPivot);
+
+    exteriorGroup.add(hStabPivot);
+    hStabPivots.push(hStabPivot);
     elevatorPivots.push(elevPivot);
   }
 
-  // 5. Retractable Tricycle Landing Gear (Multi-part Struts, Drag Braces, Wheel Hubs & Bogies)
-  const tireGroundY = 0.03;
+  // 5. Retractable Tricycle Landing Gear (B787 Physical Oleo Suspension, Scissor Links, Sequenced Doors & Tilting Bogies)
+  const tireGroundY = 0.02;
+  const strutPaintMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    roughness: 0.34,
+    metalness: 0.24,
+  });
   const wheelHubMat = new THREE.MeshStandardMaterial({
     color: 0xcbd5e1,
-    roughness: 0.3,
-    metalness: 0.72,
+    roughness: 0.26,
+    metalness: 0.78,
+  });
+  const brakePackMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    roughness: 0.72,
+    metalness: 0.45,
+  });
+  const brakeCaliperMat = new THREE.MeshStandardMaterial({
+    color: 0x475569,
+    roughness: 0.5,
+    metalness: 0.65,
+  });
+  const wheelBayMat = new THREE.MeshStandardMaterial({
+    color: 0x0b1220,
+    roughness: 0.88,
+    metalness: 0.15,
+    side: THREE.DoubleSide,
   });
 
-  // Nose Gear Assembly
+  // Helper to build a realistic multi-part aviation wheel (tire + sidewall bead + machined rim + axle hubcap)
+  const buildWheelMesh = (
+    tireR: number,
+    tireWidth: number,
+    addBrakeRotor: boolean,
+    brakeSide: -1 | 1,
+  ): THREE.Group => {
+    const wheelGroup = new THREE.Group();
+
+    const tire = new THREE.Mesh(
+      new THREE.CylinderGeometry(tireR, tireR, tireWidth, 24),
+      tireMat,
+    );
+    tire.rotation.z = Math.PI / 2;
+    tire.castShadow = true;
+    tire.receiveShadow = true;
+    wheelGroup.add(tire);
+
+    // Chamfered tire shoulder sidewall rings
+    const shoulderRing = new THREE.Mesh(
+      new THREE.TorusGeometry(tireR * 0.84, tireWidth * 0.16, 8, 24),
+      tireMat,
+    );
+    shoulderRing.rotation.y = Math.PI / 2;
+    wheelGroup.add(shoulderRing);
+
+    // Machined alloy wheel hub
+    const rim = new THREE.Mesh(
+      new THREE.CylinderGeometry(tireR * 0.55, tireR * 0.55, tireWidth * 1.03, 18),
+      wheelHubMat,
+    );
+    rim.rotation.z = Math.PI / 2;
+    wheelGroup.add(rim);
+
+    // Center axle hubcap
+    const hubCap = new THREE.Mesh(
+      new THREE.CylinderGeometry(tireR * 0.22, tireR * 0.2, tireWidth * 1.12, 12),
+      darkMetalMat,
+    );
+    hubCap.rotation.z = Math.PI / 2;
+    wheelGroup.add(hubCap);
+
+    if (addBrakeRotor) {
+      const rotor = new THREE.Mesh(
+        new THREE.CylinderGeometry(tireR * 0.46, tireR * 0.46, tireWidth * 0.36, 16),
+        brakePackMat,
+      );
+      rotor.rotation.z = Math.PI / 2;
+      rotor.position.x = -brakeSide * (tireWidth * 0.34);
+      wheelGroup.add(rotor);
+    }
+
+    return wheelGroup;
+  };
+
+  // Nose Gear Assembly & Nose Wheel Well Bay
   const noseMountY = fuselageCenterY - r * 0.68;
+  const noseGearZ = -halfLen + (isB787 ? 7.8 : 5.2);
   const noseTireR = isB787 ? 0.45 : 0.36;
   const noseAxleY = -noseMountY + noseTireR + tireGroundY;
   const noseStrutLen = Math.max(0.6, Math.abs(noseAxleY));
+  const noseMaxStrokeM = isB787 ? 0.34 : 0.22;
+
+  // Nose Wheel Well Bay & Sequenced Clamshell Doors (B787)
+  let noseDoorLeftPivot: THREE.Group | null = null;
+  let noseDoorRightPivot: THREE.Group | null = null;
+  if (isB787) {
+    const noseBay = new THREE.Mesh(
+      new THREE.BoxGeometry(1.02, 0.78, 2.95),
+      wheelBayMat,
+    );
+    noseBay.position.set(0, noseMountY + 0.32, noseGearZ - 1.35);
+    exteriorGroup.add(noseBay);
+
+    for (const side of [-1, 1] as const) {
+      const doorPivot = new THREE.Group();
+      doorPivot.position.set(side * 0.52, noseMountY - 0.08, noseGearZ - 1.35);
+
+      const doorPanel = new THREE.Mesh(
+        new THREE.BoxGeometry(0.51, 0.05, 2.86),
+        strutPaintMat,
+      );
+      doorPanel.position.x = -side * 0.255;
+      doorPivot.add(doorPanel);
+
+      const innerFrame = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.04, 2.65),
+        wheelBayMat,
+      );
+      innerFrame.position.set(-side * 0.255, 0.035, 0);
+      doorPivot.add(innerFrame);
+
+      exteriorGroup.add(doorPivot);
+      if (side === -1) noseDoorLeftPivot = doorPivot;
+      else noseDoorRightPivot = doorPivot;
+    }
+  }
+
   const noseGearPivot = new THREE.Group();
-  noseGearPivot.position.set(0, noseMountY, -halfLen + (isB787 ? 7.8 : 5.2));
+  noseGearPivot.position.set(0, noseMountY, noseGearZ);
 
   const noseUpperBarrelLen = noseStrutLen * 0.64;
   const noseUpperBarrel = new THREE.Mesh(
-    new THREE.CylinderGeometry(isB787 ? 0.145 : 0.115, isB787 ? 0.135 : 0.105, noseUpperBarrelLen, 14),
-    wingMat,
+    new THREE.CylinderGeometry(isB787 ? 0.15 : 0.115, isB787 ? 0.14 : 0.105, noseUpperBarrelLen, 16),
+    strutPaintMat,
   );
   noseUpperBarrel.position.y = -noseUpperBarrelLen * 0.5;
+  noseGearPivot.add(noseUpperBarrel);
 
-  const noseOleoLen = noseStrutLen - noseUpperBarrelLen + 0.08;
-  const noseOleoPiston = new THREE.Mesh(
-    new THREE.CylinderGeometry(isB787 ? 0.1 : 0.08, isB787 ? 0.1 : 0.08, noseOleoLen, 12),
-    chromeMat,
-  );
-  noseOleoPiston.position.y = -noseUpperBarrelLen - noseOleoLen * 0.5 + 0.08;
-
-  const noseDragBrace = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.045, 0.045, noseStrutLen * 0.68, 8),
+  // Articulated Forward Folding Drag Brace (Upper + Lower Link)
+  const noseDragUpper = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.048, 0.044, noseStrutLen * 0.42, 10),
     darkMetalMat,
   );
-  noseDragBrace.position.set(0, -noseStrutLen * 0.34, 0.24);
-  noseDragBrace.rotation.x = 0.52;
+  noseDragUpper.position.set(0, -noseStrutLen * 0.22, -0.34);
+  noseDragUpper.rotation.x = -0.68;
+  noseGearPivot.add(noseDragUpper);
+
+  const noseDragLower = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.042, 0.046, noseStrutLen * 0.38, 10),
+    strutPaintMat,
+  );
+  noseDragLower.position.set(0, -noseStrutLen * 0.46, -0.26);
+  noseDragLower.rotation.x = 0.56;
+  noseGearPivot.add(noseDragLower);
+
+  // Dual Nose Strut Taxi / Landing Light Cluster
+  const ldgGlowMat = new THREE.MeshBasicMaterial({
+    color: 0xfef9c3,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const noseLightHousing = new THREE.Mesh(
+    new THREE.BoxGeometry(isB787 ? 0.36 : 0.26, 0.13, 0.14),
+    darkMetalMat,
+  );
+  noseLightHousing.position.set(0, -noseStrutLen * 0.48, -0.17);
+  noseGearPivot.add(noseLightHousing);
+
+  const noseLightLenses: THREE.Mesh[] = [];
+  for (const lx of isB787 ? [-0.09, 0.09] : [0]) {
+    const lens = new THREE.Mesh(new THREE.SphereGeometry(isB787 ? 0.065 : 0.08, 10, 10), ldgGlowMat);
+    lens.position.set(lx, -noseStrutLen * 0.48, -0.23);
+    noseGearPivot.add(lens);
+    noseLightLenses.push(lens);
+  }
+
+  // Forward runway/taxi SpotLight beam (zero extra shadow pass cost)
+  const noseLandingSpot = new THREE.SpotLight(0xfff4d6, 0, 260, Math.PI * 0.16, 0.55, 1.05);
+  noseLandingSpot.castShadow = false;
+  noseLandingSpot.position.set(0, -noseStrutLen * 0.48, -0.32);
+  const noseLandingSpotTarget = new THREE.Object3D();
+  noseLandingSpotTarget.position.set(0, -noseStrutLen - 1.6, -58);
+  noseLandingSpot.target = noseLandingSpotTarget;
+  noseGearPivot.add(noseLandingSpot, noseLandingSpotTarget);
+
+  // Steerable Nose Fork + Telescoping Chrome Oleo + Scissor Torque Link
+  const noseSteerGroup = new THREE.Group();
+  noseGearPivot.add(noseSteerGroup);
+
+  // Hydraulic Steering Collar & Twin Actuators
+  if (isB787) {
+    const steerCollar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.185, 0.185, 0.16, 16),
+      darkMetalMat,
+    );
+    steerCollar.position.y = -noseUpperBarrelLen + 0.12;
+    noseSteerGroup.add(steerCollar);
+
+    for (const sx of [-0.14, 0.14]) {
+      const steerCyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.036, 0.036, 0.38, 10),
+        chromeMat,
+      );
+      steerCyl.rotation.x = Math.PI / 2;
+      steerCyl.position.set(sx, -noseUpperBarrelLen + 0.12, 0.14);
+      noseSteerGroup.add(steerCyl);
+    }
+  }
+
+  const noseLowerGroup = new THREE.Group();
+  noseSteerGroup.add(noseLowerGroup);
+
+  const noseOleoLen = noseStrutLen * 0.54;
+  const noseOleoPiston = new THREE.Mesh(
+    new THREE.CylinderGeometry(isB787 ? 0.105 : 0.08, isB787 ? 0.105 : 0.08, noseOleoLen, 14),
+    chromeMat,
+  );
+  noseOleoPiston.position.y = noseAxleY + noseOleoLen * 0.5;
+  noseLowerGroup.add(noseOleoPiston);
 
   const noseAxleBar = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.075, 0.075, 0.72, 12),
+    new THREE.CylinderGeometry(0.078, 0.078, isB787 ? 0.82 : 0.68, 12),
     darkMetalMat,
   );
   noseAxleBar.rotation.z = Math.PI / 2;
   noseAxleBar.position.y = noseAxleY;
+  noseLowerGroup.add(noseAxleBar);
 
-  noseGearPivot.add(noseUpperBarrel, noseOleoPiston, noseDragBrace, noseAxleBar);
-
-  const noseWheels: THREE.Mesh[] = [];
-  for (const wx of [-0.26, 0.26]) {
-    const tire = new THREE.Mesh(new THREE.CylinderGeometry(noseTireR, noseTireR, 0.21, 20), tireMat);
-    tire.rotation.z = Math.PI / 2;
-    tire.position.set(wx, noseAxleY, 0);
-    tire.castShadow = true;
-
-    const rim = new THREE.Mesh(
-      new THREE.CylinderGeometry(noseTireR * 0.56, noseTireR * 0.56, 0.225, 16),
-      wheelHubMat,
+  // Nose Gravel/Spray Deflector Bar (B787)
+  if (isB787) {
+    const sprayBar = new THREE.Mesh(
+      new THREE.BoxGeometry(0.76, 0.05, 0.14),
+      darkMetalMat,
     );
-    rim.rotation.z = Math.PI / 2;
-    rim.position.set(wx, noseAxleY, 0);
+    sprayBar.position.set(0, noseAxleY - 0.14, 0.34);
+    noseLowerGroup.add(sprayBar);
+  }
 
-    noseGearPivot.add(tire, rim);
-    noseWheels.push(tire);
+  // Articulated Nose Scissor Torque Links
+  const noseTorqueUpperY = -noseUpperBarrelLen + 0.06;
+  const noseTorqueLowerY = noseAxleY + noseTireR * 0.58;
+  const noseTorqueSpan = Math.max(0.35, noseTorqueUpperY - noseTorqueLowerY);
+  const noseTorqueArmLen = noseTorqueSpan * 0.64;
+
+  const noseTorqueUpperPivot = new THREE.Group();
+  noseTorqueUpperPivot.position.set(0, noseTorqueUpperY, 0.15);
+  const noseTorqueUpperArm = new THREE.Mesh(
+    new THREE.BoxGeometry(0.09, noseTorqueArmLen, 0.075),
+    strutPaintMat,
+  );
+  noseTorqueUpperArm.position.y = -noseTorqueArmLen * 0.5;
+  noseTorqueUpperPivot.add(noseTorqueUpperArm);
+  noseSteerGroup.add(noseTorqueUpperPivot);
+
+  const noseTorqueLowerPivot = new THREE.Group();
+  noseTorqueLowerPivot.position.set(0, noseTorqueLowerY, 0.15);
+  const noseTorqueLowerArm = new THREE.Mesh(
+    new THREE.BoxGeometry(0.085, noseTorqueArmLen, 0.075),
+    strutPaintMat,
+  );
+  noseTorqueLowerArm.position.y = noseTorqueArmLen * 0.5;
+  noseTorqueLowerPivot.add(noseTorqueLowerArm);
+  noseLowerGroup.add(noseTorqueLowerPivot);
+
+  const noseWheels: THREE.Group[] = [];
+  for (const wx of isB787 ? [-0.31, 0.31] : [-0.25, 0.25]) {
+    const wheel = buildWheelMesh(noseTireR, isB787 ? 0.24 : 0.2, false, wx < 0 ? -1 : 1);
+    wheel.position.set(wx, noseAxleY, 0);
+    noseLowerGroup.add(wheel);
+    noseWheels.push(wheel);
   }
   exteriorGroup.add(noseGearPivot);
 
-  // Left & Right Main Landing Gear Assemblies (anchored into underwing box)
-  const mainTireR = isB787 ? 0.6 : 0.52;
+  // Left & Right Main Landing Gear Assemblies (Underwing Trunnions, Wheel Wells, Sequenced Belly Doors & 4-Wheel Tilting Bogies)
+  const mainTireR = isB787 ? 0.62 : 0.52;
   const mainGearX = isB787 ? 4.9 : 3.65;
   const mainGearZ = isB787 ? 2.9 : 1.5;
   const mainMountY = wingY + Math.sin(baseDihedral) * mainGearX - 0.14;
   const mainAxleY = -mainMountY + mainTireR + tireGroundY;
   const mainStrutLen = Math.max(0.8, Math.abs(mainAxleY));
-  const mainGearPivots: Array<{ pivot: THREE.Group; side: -1 | 1; wheels: THREE.Mesh[] }> = [];
+  const mainMaxStrokeM = isB787 ? 0.42 : 0.26;
+
+  const mainGearPivots: MainGearRigHandles[] = [];
 
   for (const side of [-1, 1] as const) {
+    // Underwing / Belly Main Wheel Well Bay + Sequenced Inboard Keel Door (B787)
+    let bellyDoorPivot: THREE.Group | null = null;
+    if (isB787) {
+      const mainBay = new THREE.Mesh(
+        new THREE.BoxGeometry(3.45, 0.72, 2.75),
+        wheelBayMat,
+      );
+      mainBay.position.set(side * 2.15, fuselageCenterY - r * 0.64, mainGearZ);
+      exteriorGroup.add(mainBay);
+
+      const doorPivot = new THREE.Group();
+      doorPivot.position.set(side * 0.22, fuselageCenterY - r * 0.86, mainGearZ);
+      const keelDoorPanel = new THREE.Mesh(
+        new THREE.BoxGeometry(2.1, 0.06, 2.55),
+        new THREE.MeshStandardMaterial({ color: livery.bellyColor, roughness: 0.4, metalness: 0.2 }),
+      );
+      keelDoorPanel.position.x = side * 1.05;
+      doorPivot.add(keelDoorPanel);
+
+      const keelInnerRib = new THREE.Mesh(
+        new THREE.BoxGeometry(1.9, 0.045, 2.35),
+        wheelBayMat,
+      );
+      keelInnerRib.position.set(side * 1.05, 0.04, 0);
+      doorPivot.add(keelInnerRib);
+
+      exteriorGroup.add(doorPivot);
+      bellyDoorPivot = doorPivot;
+    }
+
     const pivot = new THREE.Group();
     pivot.position.set(side * mainGearX, mainMountY, mainGearZ);
 
-    const upperLen = mainStrutLen * 0.66;
+    const upperLen = mainStrutLen * 0.64;
     const upperStrut = new THREE.Mesh(
-      new THREE.CylinderGeometry(isB787 ? 0.2 : 0.15, isB787 ? 0.18 : 0.135, upperLen, 14),
-      wingMat,
+      new THREE.CylinderGeometry(isB787 ? 0.22 : 0.15, isB787 ? 0.195 : 0.135, upperLen, 16),
+      strutPaintMat,
     );
     upperStrut.position.y = -upperLen * 0.5;
+    upperStrut.castShadow = true;
     pivot.add(upperStrut);
 
-    const lowerLen = mainStrutLen - upperLen + 0.1;
-    const lowerOleo = new THREE.Mesh(
-      new THREE.CylinderGeometry(isB787 ? 0.145 : 0.11, isB787 ? 0.145 : 0.11, lowerLen, 12),
-      chromeMat,
-    );
-    lowerOleo.position.y = -upperLen - lowerLen * 0.5 + 0.1;
-    pivot.add(lowerOleo);
+    // Wing-mounted Strut Fairing Door (follows main strut cleanly on retraction)
+    if (isB787) {
+      const strutDoor = new THREE.Mesh(
+        new THREE.BoxGeometry(0.08, upperLen * 0.96, 1.35),
+        new THREE.MeshStandardMaterial({ color: livery.bellyColor, roughness: 0.36, metalness: 0.22 }),
+      );
+      strutDoor.position.set(side * 0.29, -upperLen * 0.46, 0);
+      pivot.add(strutDoor);
+    }
 
-    // Side-stay diagonal brace & torque link knee
+    // Folding Side-Stay Brace & Jury Strut
     const braceLen = mainStrutLen * 0.74;
     const sideStay = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.055, braceLen, 10),
-      darkMetalMat,
+      new THREE.CylinderGeometry(0.068, 0.06, braceLen, 12),
+      strutPaintMat,
     );
-    sideStay.position.set(-side * 0.52, -mainStrutLen * 0.34, 0);
-    sideStay.rotation.z = side * 0.68;
+    sideStay.position.set(-side * 0.56, -mainStrutLen * 0.33, 0);
+    sideStay.rotation.z = side * 0.72;
     pivot.add(sideStay);
 
-    const torqueLink = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.38, 0.22), darkMetalMat);
-    torqueLink.position.set(0, -upperLen + 0.05, 0.2);
-    pivot.add(torqueLink);
+    const juryStrut = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.036, 0.036, mainStrutLen * 0.42, 8),
+      darkMetalMat,
+    );
+    juryStrut.position.set(-side * 0.28, -mainStrutLen * 0.18, 0.18);
+    juryStrut.rotation.z = -side * 0.45;
+    pivot.add(juryStrut);
 
-    const wheelY = mainAxleY;
-    const wheels: THREE.Mesh[] = [];
+    // Lower Telescoping Chrome Oleo Group (moves vertically with side compression)
+    const lowerGroup = new THREE.Group();
+    pivot.add(lowerGroup);
+
+    const lowerLen = mainStrutLen * 0.54;
+    const lowerOleo = new THREE.Mesh(
+      new THREE.CylinderGeometry(isB787 ? 0.155 : 0.11, isB787 ? 0.155 : 0.11, lowerLen, 14),
+      chromeMat,
+    );
+    lowerOleo.position.y = mainAxleY + lowerLen * 0.5;
+    lowerGroup.add(lowerOleo);
+
+    // Articulated Rear Scissor Torque-Link Assembly
+    const torqueUpperY = -upperLen + 0.08;
+    const torqueLowerY = mainAxleY + mainTireR * 0.72;
+    const torqueSpan = Math.max(0.4, torqueUpperY - torqueLowerY);
+    const torqueArmLen = torqueSpan * 0.64;
+
+    const torqueUpperPivot = new THREE.Group();
+    torqueUpperPivot.position.set(0, torqueUpperY, 0.23);
+    const torqueUpperArm = new THREE.Mesh(
+      new THREE.BoxGeometry(0.11, torqueArmLen, 0.095),
+      strutPaintMat,
+    );
+    torqueUpperArm.position.y = -torqueArmLen * 0.5;
+    torqueUpperPivot.add(torqueUpperArm);
+    pivot.add(torqueUpperPivot);
+
+    const torqueLowerPivot = new THREE.Group();
+    torqueLowerPivot.position.set(0, torqueLowerY, 0.23);
+    const torqueLowerArm = new THREE.Mesh(
+      new THREE.BoxGeometry(0.1, torqueArmLen, 0.095),
+      strutPaintMat,
+    );
+    torqueLowerArm.position.y = torqueArmLen * 0.5;
+    torqueLowerPivot.add(torqueLowerArm);
+    lowerGroup.add(torqueLowerPivot);
+
+    const wheels: THREE.Group[] = [];
+    let bogiePivot: THREE.Group | null = null;
+    let bogieActuator: THREE.Mesh | null = null;
+
     if (isB787) {
-      // Widebody 4-wheel tandem bogie beam + twin axles
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.18, 1.56), darkMetalMat);
-      beam.position.set(0, wheelY, 0);
-      pivot.add(beam);
+      // Boeing 787 4-Wheel Tandem Articulated Bogie Truck + Hydraulic Tilt Actuator
+      bogiePivot = new THREE.Group();
+      bogiePivot.position.set(0, mainAxleY, 0);
+      lowerGroup.add(bogiePivot);
 
-      for (const bz of [-0.68, 0.68]) {
-        const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.94, 12), darkMetalMat);
+      const trunnionClevis = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18, 0.18, 0.44, 14),
+        darkMetalMat,
+      );
+      trunnionClevis.rotation.z = Math.PI / 2;
+      bogiePivot.add(trunnionClevis);
+
+      const beam = new THREE.Mesh(
+        new THREE.BoxGeometry(0.32, 0.22, 1.88),
+        strutPaintMat,
+      );
+      beam.castShadow = true;
+      bogiePivot.add(beam);
+
+      // Hydraulic Bogie Pitch Trimmer Actuator connecting lower oleo collar to forward truck beam
+      const actuatorCyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.052, 0.044, 0.88, 10),
+        chromeMat,
+      );
+      actuatorCyl.position.set(0, mainAxleY + 0.42, -0.34);
+      actuatorCyl.rotation.x = 0.56;
+      lowerGroup.add(actuatorCyl);
+      bogieActuator = actuatorCyl;
+
+      for (const bz of [-0.78, 0.78]) {
+        const axle = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.092, 0.092, 1.04, 14),
+          darkMetalMat,
+        );
         axle.rotation.z = Math.PI / 2;
-        axle.position.set(0, wheelY, bz);
-        pivot.add(axle);
+        axle.position.set(0, 0, bz);
+        bogiePivot.add(axle);
 
-        for (const wx of [-0.38, 0.38]) {
-          const tire = new THREE.Mesh(new THREE.CylinderGeometry(mainTireR, mainTireR, 0.3, 22), tireMat);
-          tire.rotation.z = Math.PI / 2;
-          tire.position.set(wx, wheelY, bz);
-          tire.castShadow = true;
-
-          const rim = new THREE.Mesh(
-            new THREE.CylinderGeometry(mainTireR * 0.54, mainTireR * 0.54, 0.315, 16),
-            wheelHubMat,
+        for (const wx of [-0.42, 0.42]) {
+          const wSide: -1 | 1 = wx < 0 ? -1 : 1;
+          // Non-rotating Brake Caliper Bracket fixed to axle
+          const caliper = new THREE.Mesh(
+            new THREE.BoxGeometry(0.16, 0.28, 0.34),
+            brakeCaliperMat,
           );
-          rim.rotation.z = Math.PI / 2;
-          rim.position.set(wx, wheelY, bz);
+          caliper.position.set(wx - wSide * 0.16, 0.06, bz);
+          bogiePivot.add(caliper);
 
-          pivot.add(tire, rim);
-          wheels.push(tire);
+          const wheel = buildWheelMesh(mainTireR, 0.34, true, wSide);
+          wheel.position.set(wx, 0, bz);
+          bogiePivot.add(wheel);
+          wheels.push(wheel);
         }
       }
     } else {
-      const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.78, 12), darkMetalMat);
+      const axle = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.08, 0.08, 0.78, 12),
+        darkMetalMat,
+      );
       axle.rotation.z = Math.PI / 2;
-      axle.position.set(0, wheelY, 0);
-      pivot.add(axle);
+      axle.position.set(0, mainAxleY, 0);
+      lowerGroup.add(axle);
 
       for (const wx of [-0.29, 0.29]) {
-        const tire = new THREE.Mesh(new THREE.CylinderGeometry(mainTireR, mainTireR, 0.27, 22), tireMat);
-        tire.rotation.z = Math.PI / 2;
-        tire.position.set(wx, wheelY, 0);
-        tire.castShadow = true;
-
-        const rim = new THREE.Mesh(
-          new THREE.CylinderGeometry(mainTireR * 0.54, mainTireR * 0.54, 0.285, 16),
-          wheelHubMat,
-        );
-        rim.rotation.z = Math.PI / 2;
-        rim.position.set(wx, wheelY, 0);
-
-        pivot.add(tire, rim);
-        wheels.push(tire);
+        const wSide: -1 | 1 = wx < 0 ? -1 : 1;
+        const wheel = buildWheelMesh(mainTireR, 0.27, true, wSide);
+        wheel.position.set(wx, mainAxleY, 0);
+        lowerGroup.add(wheel);
+        wheels.push(wheel);
       }
     }
+
     exteriorGroup.add(pivot);
-    mainGearPivots.push({ pivot, side, wheels });
+    mainGearPivots.push({
+      pivot,
+      side,
+      lowerGroup,
+      bogiePivot,
+      bogieActuator,
+      torqueUpperPivot,
+      torqueLowerPivot,
+      torqueUpperY,
+      torqueLowerY,
+      torqueArmLen,
+      bellyDoorPivot,
+      wheels,
+    });
   }
 
-  // Landing Light Glow Cones
-  const ldgGlowMat = new THREE.MeshBasicMaterial({
-    color: 0xfef9c3,
-    transparent: true,
-    opacity: 0.85,
-  });
-  const ldgLightMesh = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), ldgGlowMat);
-  ldgLightMesh.position.set(0, -noseStrutLen * 0.55, -0.18);
-  noseGearPivot.add(ldgLightMesh);
-
-  let fanAngle = 0;
+  const animRuntime: PhysicsAnimRuntime = { fanAngleRad: 0 };
+  const physicsRig: AircraftPhysicsRig = {
+    exteriorGroup,
+    leftWing,
+    rightWing,
+    hStabPivots,
+    elevatorPivots,
+    rudderPivot,
+    fanRotors,
+    noseGear: {
+      pivot: noseGearPivot,
+      steerGroup: noseSteerGroup,
+      lowerGroup: noseLowerGroup,
+      torqueUpperPivot: noseTorqueUpperPivot,
+      torqueLowerPivot: noseTorqueLowerPivot,
+      torqueUpperY: noseTorqueUpperY,
+      torqueLowerY: noseTorqueLowerY,
+      torqueArmLen: noseTorqueArmLen,
+      doorLeftPivot: noseDoorLeftPivot,
+      doorRightPivot: noseDoorRightPivot,
+      wheels: noseWheels,
+      lightLenses: noseLightLenses,
+      noseLandingSpot,
+    },
+    mainGears: mainGearPivots,
+    mainMaxStrokeM,
+    noseMaxStrokeM,
+  };
 
   const updateAnimations = (state: FlightState, dt: number, elapsed: number) => {
-    // Control surfaces
-    const aileronDefl = state.aileronInput * 0.38;
-    leftWing.aileronPivot.rotation.x = THREE.MathUtils.damp(leftWing.aileronPivot.rotation.x, -aileronDefl, 12, dt);
-    rightWing.aileronPivot.rotation.x = THREE.MathUtils.damp(rightWing.aileronPivot.rotation.x, aileronDefl, 12, dt);
-
-    const flapDefl = state.flapsActual * 0.58;
-    leftWing.flapPivot.rotation.x = flapDefl;
-    rightWing.flapPivot.rotation.x = flapDefl;
-
-    const spoilerDefl = -state.spoilersDetent * 0.75;
-    leftWing.spoilerPivot.rotation.x = THREE.MathUtils.damp(leftWing.spoilerPivot.rotation.x, spoilerDefl, 10, dt);
-    rightWing.spoilerPivot.rotation.x = THREE.MathUtils.damp(rightWing.spoilerPivot.rotation.x, spoilerDefl, 10, dt);
-
-    // Composite aerodynamic wing flex (prominent on B787 Dreamliner in flight)
-    if (isB787) {
-      const airLoad = state.onGround
-        ? 0
-        : THREE.MathUtils.clamp((state.iasKts - 90) / 170, 0, 1) *
-          (0.036 + THREE.MathUtils.clamp(state.gForce - 1, -0.5, 1.5) * 0.024);
-      leftWing.wingGroup.rotation.z = THREE.MathUtils.damp(leftWing.wingGroup.rotation.z, -airLoad, 4, dt);
-      rightWing.wingGroup.rotation.z = THREE.MathUtils.damp(rightWing.wingGroup.rotation.z, airLoad, 4, dt);
-    }
-
-    const elevDefl = state.elevatorInput * 0.38;
-    elevatorPivots.forEach((ep) => {
-      ep.rotation.x = THREE.MathUtils.damp(ep.rotation.x, elevDefl, 12, dt);
-    });
-    rudderPivot.rotation.y = THREE.MathUtils.damp(rudderPivot.rotation.y, state.rudderInput * 0.42, 12, dt);
-
-    // Spinning fans
-    const avgN1 = (state.eng1N1 + state.eng2N1) * 0.5;
-    fanAngle += (avgN1 / 100) * 38 * dt;
-    fanRotors.forEach((rMesh) => {
-      rMesh.rotation.z = fanAngle;
-    });
-
-    // Landing Gear Retraction (nose swings forward into nose bay, main swings inward into belly bay)
-    const retractProgress = 1 - state.gearPosition;
-    noseGearPivot.rotation.x = retractProgress * 1.56;
-    noseGearPivot.visible = state.gearPosition > 0.04;
-    mainGearPivots.forEach(({ pivot, side, wheels }) => {
-      pivot.rotation.z = -side * retractProgress * 1.52;
-      pivot.visible = state.gearPosition > 0.04;
-      if (state.onGround && state.groundSpeedKts > 0.5) {
-        const wheelSpin = (state.groundSpeedKts * 0.514 * dt) / mainTireR;
-        wheels.forEach((w) => (w.rotation.x -= wheelSpin));
-      }
-    });
-    if (state.onGround && state.groundSpeedKts > 0.5) {
-      const nSpin = (state.groundSpeedKts * 0.514 * dt) / noseTireR;
-      noseWheels.forEach((w) => (w.rotation.x -= nSpin));
-    }
-
-    // Strobe & Landing Lights
-    const strobeFlash = state.batteryOn && state.strobeLights && Math.sin(elapsed * 9) > 0.85;
-    leftWing.strobeLamp.visible = strobeFlash;
-    rightWing.strobeLamp.visible = strobeFlash;
-    ldgLightMesh.visible = state.batteryOn && state.landingLights && state.gearPosition > 0.5;
+    applyAerodynamicsTo3DModel(physicsRig, state, spec, animRuntime, dt, elapsed);
   };
 
   const dispose = () => {

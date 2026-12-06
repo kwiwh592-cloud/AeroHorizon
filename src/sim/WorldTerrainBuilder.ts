@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import { getPhysicalRunwayStrips, PhysicalRunwayStrip } from '../data/aviationData';
 import { Airport } from '../types/aviation';
 import { latLonToWorldXZ } from './FlightPhysicsEngine';
+import { buildRunwayLighting, RunwayLightingHandle } from './RunwayLightingBuilder';
 
 const DEG2RAD = Math.PI / 180;
 
@@ -71,7 +73,7 @@ function createProceduralTerrainFallback(isNight: boolean): THREE.CanvasTexture 
   return tex;
 }
 
-function createRunwayTexture(runwayName: string): THREE.CanvasTexture {
+function createRunwayTexture(primaryName: string, reciprocalName?: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 2048;
@@ -81,12 +83,14 @@ function createRunwayTexture(runwayName: string): THREE.CanvasTexture {
   ctx.fillStyle = '#252930';
   ctx.fillRect(0, 0, 512, 2048);
 
-  // Tire rubber marks near touchdown zones
-  const grad1 = ctx.createRadialGradient(256, 360, 10, 256, 360, 140);
-  grad1.addColorStop(0, 'rgba(10, 10, 12, 0.55)');
-  grad1.addColorStop(1, 'rgba(10, 10, 12, 0)');
-  ctx.fillStyle = grad1;
-  ctx.fillRect(100, 200, 312, 320);
+  // Tire rubber marks near both touchdown zones
+  for (const touchY of [360, 1688]) {
+    const grad = ctx.createRadialGradient(256, touchY, 10, 256, touchY, 135);
+    grad.addColorStop(0, 'rgba(10, 10, 12, 0.52)');
+    grad.addColorStop(1, 'rgba(10, 10, 12, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(100, touchY - 150, 312, 300);
+  }
 
   // Side stripes
   ctx.fillStyle = '#e2e8f0';
@@ -100,17 +104,26 @@ function createRunwayTexture(runwayName: string): THREE.CanvasTexture {
     }
   }
 
-  // Runway designation number
+  // Primary runway designation number (+Z threshold end)
   ctx.fillStyle = '#f8fafc';
   ctx.font = '700 84px "Outfit", sans-serif';
   ctx.textAlign = 'center';
   ctx.save();
   ctx.translate(256, 1780);
-  ctx.fillText(runwayName, 0, 0);
+  ctx.fillText(primaryName, 0, 0);
   ctx.restore();
 
+  // Reciprocal runway designation number (-Z threshold end, facing incoming opposite traffic)
+  if (reciprocalName) {
+    ctx.save();
+    ctx.translate(256, 268);
+    ctx.rotate(Math.PI);
+    ctx.fillText(reciprocalName, 0, 0);
+    ctx.restore();
+  }
+
   // Centerline dashed markings
-  for (let y = 260; y < 1640; y += 95) {
+  for (let y = 360; y < 1680; y += 95) {
     ctx.fillRect(249, y, 14, 52);
   }
 
@@ -119,49 +132,177 @@ function createRunwayTexture(runwayName: string): THREE.CanvasTexture {
   return tex;
 }
 
+interface AirportClusterMaterials {
+  rwyMats: THREE.MeshStandardMaterial[];
+  taxiMat: THREE.MeshStandardMaterial;
+  termMat: THREE.MeshStandardMaterial;
+  glassMat: THREE.MeshStandardMaterial;
+  cityMat: THREE.MeshStandardMaterial;
+}
+
+function isInsideAnyRunwayZone(
+  clusterX: number,
+  clusterZ: number,
+  strips: PhysicalRunwayStrip[],
+  padWidthM: number,
+  padLengthM: number,
+): boolean {
+  for (let i = 0; i < strips.length; i++) {
+    const s = strips[i];
+    const dx = clusterX - s.offsetEastM;
+    const dz = clusterZ + s.offsetNorthM;
+    const rot = -(s.primary.headingDeg * DEG2RAD);
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    // Transform cluster offset into strip local frame
+    const lx = dx * cos - dz * sin;
+    const lz = dx * sin + dz * cos;
+    if (
+      Math.abs(lx) < s.widthM * 0.5 + padWidthM &&
+      Math.abs(lz) < s.primary.lengthM * 0.5 + padLengthM
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildAirportCluster(
   airport: Airport,
   originLat: number,
   originLon: number,
   maxAnisotropy: number,
   groundY: number,
+  clusterMaterials: AirportClusterMaterials[],
+  runwayLightings: RunwayLightingHandle[],
+  activeRunwayIds: string[],
 ): THREE.Group {
   const group = new THREE.Group();
   const pos = latLonToWorldXZ(airport.lat, airport.lon, originLat, originLon);
   group.position.set(pos.x, groundY + 0.04, pos.z);
-  group.rotation.y = -(airport.runwayHeadingDeg * DEG2RAD);
 
-  const rwyLen = airport.runwayLengthM;
-  const rwyWidth = 52;
+  const strips = getPhysicalRunwayStrips(airport);
+  const primaryStrip = strips[0];
+  const rwyMats: THREE.MeshStandardMaterial[] = [];
 
-  // Runway surface
-  const rwyTex = createRunwayTexture(airport.runwayName);
-  rwyTex.anisotropy = Math.min(8, maxAnisotropy);
-  const rwyMat = new THREE.MeshStandardMaterial({
-    map: rwyTex,
-    roughness: 0.82,
-    metalness: 0.06,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
-  });
-  const rwyMesh = new THREE.Mesh(new THREE.PlaneGeometry(rwyWidth, rwyLen), rwyMat);
-  rwyMesh.rotation.x = -Math.PI / 2;
-  rwyMesh.receiveShadow = true;
-  group.add(rwyMesh);
+  // Choose terminal/taxiway side (+1 or -1) on primary strip that avoids secondary parallel strips
+  let taxiSide: 1 | -1 = 1;
+  if (primaryStrip && strips.length > 1) {
+    const pRot = -(primaryStrip.primary.headingDeg * DEG2RAD);
+    const cosP = Math.cos(pRot);
+    const sinP = Math.sin(pRot);
+    const testSide = (side: 1 | -1) => {
+      const lx = side * 175;
+      const cx = primaryStrip.offsetEastM + lx * cosP;
+      const cz = -primaryStrip.offsetNorthM - lx * sinP;
+      return isInsideAnyRunwayZone(cx, cz, strips.slice(1), 110, 120);
+    };
+    if (testSide(1) && !testSide(-1)) {
+      taxiSide = -1;
+    }
+  }
 
-  // Parallel Taxiway + Connectors
+  // Render every physical runway strip of the airport with dual-end markings & lighting
+  let taxiLightingMounted = false;
+  for (let i = 0; i < strips.length; i++) {
+    const s = strips[i];
+    const stripGroup = new THREE.Group();
+    stripGroup.position.set(s.offsetEastM, i * 0.005, -s.offsetNorthM);
+    stripGroup.rotation.y = -(s.primary.headingDeg * DEG2RAD);
+
+    const rwyTex = createRunwayTexture(s.primary.id, s.reciprocal?.id);
+    rwyTex.anisotropy = Math.min(8, maxAnisotropy);
+    const rwyMat = new THREE.MeshStandardMaterial({
+      map: rwyTex,
+      roughness: 0.82,
+      metalness: 0.06,
+      polygonOffset: true,
+      polygonOffsetFactor: -1 - i,
+      polygonOffsetUnits: -1 - i,
+    });
+    rwyMats.push(rwyMat);
+
+    const rwyMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(s.widthM, s.primary.lengthM),
+      rwyMat,
+    );
+    rwyMesh.rotation.x = -Math.PI / 2;
+    rwyMesh.receiveShadow = true;
+    stripGroup.add(rwyMesh);
+    group.add(stripGroup);
+
+    // Mount active ICAO runway/approach lighting or secondary strip lighting
+    const activeEnds = [s.primary, s.reciprocal].filter(
+      (r): r is NonNullable<typeof r> => Boolean(r && activeRunwayIds.includes(r.id)),
+    );
+
+    if (activeEnds.length === 0) {
+      const mountTaxiHere = i === 0 && !taxiLightingMounted;
+      if (mountTaxiHere) taxiLightingMounted = true;
+      const rl = buildRunwayLighting(s.primary.lengthM, s.widthM, {
+        includeRunwayBody: true,
+        includeApproachAndPapi: false,
+        includeTaxiwayAndBeacon: mountTaxiHere,
+        taxiSide,
+        intensityScale: 0.68,
+      });
+      rl.group.position.set(s.offsetEastM, 0.01, -s.offsetNorthM);
+      rl.group.rotation.y = -(s.primary.headingDeg * DEG2RAD);
+      group.add(rl.group);
+      runwayLightings.push(rl);
+    } else {
+      const firstEnd = activeEnds[0];
+      const mountTaxiHere = !taxiLightingMounted && (i === 0 || strips.length === 1);
+      if (mountTaxiHere) taxiLightingMounted = true;
+      const rl1 = buildRunwayLighting(firstEnd.lengthM, s.widthM, {
+        includeRunwayBody: true,
+        includeApproachAndPapi: true,
+        includeTaxiwayAndBeacon: mountTaxiHere,
+        taxiSide,
+      });
+      rl1.group.position.set(s.offsetEastM, 0.01, -s.offsetNorthM);
+      rl1.group.rotation.y = -(firstEnd.headingDeg * DEG2RAD);
+      group.add(rl1.group);
+      runwayLightings.push(rl1);
+
+      // Same-airport reciprocal runway selected for landing vs takeoff
+      if (activeEnds.length > 1) {
+        const secondEnd = activeEnds[1];
+        const rl2 = buildRunwayLighting(secondEnd.lengthM, s.widthM, {
+          includeRunwayBody: false,
+          includeApproachAndPapi: true,
+          includeTaxiwayAndBeacon: false,
+        });
+        rl2.group.position.set(s.offsetEastM, 0.01, -s.offsetNorthM);
+        rl2.group.rotation.y = -(secondEnd.headingDeg * DEG2RAD);
+        group.add(rl2.group);
+        runwayLightings.push(rl2);
+      }
+    }
+  }
+
+  // Parallel Taxiway, Connectors, Terminal & Control Tower attached to primary strip frame
+  const refLen = primaryStrip?.primary.lengthM ?? airport.runwayLengthM;
+  const refHdg = primaryStrip?.primary.headingDeg ?? airport.runwayHeadingDeg;
+  const terminalGroup = new THREE.Group();
+  terminalGroup.position.set(
+    primaryStrip?.offsetEastM ?? 0,
+    0,
+    -(primaryStrip?.offsetNorthM ?? 0),
+  );
+  terminalGroup.rotation.y = -(refHdg * DEG2RAD);
+
   const taxiMat = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.88 });
-  const taxiway = new THREE.Mesh(new THREE.PlaneGeometry(24, rwyLen * 0.92), taxiMat);
+  const taxiway = new THREE.Mesh(new THREE.PlaneGeometry(24, refLen * 0.92), taxiMat);
   taxiway.rotation.x = -Math.PI / 2;
-  taxiway.position.set(110, 0.02, 0);
-  group.add(taxiway);
+  taxiway.position.set(taxiSide * 110, 0.02, 0);
+  terminalGroup.add(taxiway);
 
-  for (const cz of [-rwyLen * 0.35, 0, rwyLen * 0.35]) {
+  for (const cz of [-refLen * 0.35, 0, refLen * 0.35]) {
     const conn = new THREE.Mesh(new THREE.PlaneGeometry(88, 24), taxiMat);
     conn.rotation.x = -Math.PI / 2;
-    conn.position.set(65, 0.015, cz);
-    group.add(conn);
+    conn.position.set(taxiSide * 65, 0.015, cz);
+    terminalGroup.add(conn);
   }
 
   // Airport Terminal & Control Tower
@@ -175,73 +316,69 @@ function buildAirportCluster(
   });
 
   const terminal = new THREE.Mesh(new THREE.BoxGeometry(64, 16, 260), termMat);
-  terminal.position.set(215, 8, -120);
+  terminal.position.set(taxiSide * 215, 8, -120);
   terminal.castShadow = true;
   terminal.receiveShadow = true;
-  group.add(terminal);
+  terminalGroup.add(terminal);
 
   const termRoof = new THREE.Mesh(new THREE.BoxGeometry(68, 2.5, 266), glassMat);
-  termRoof.position.set(215, 17, -120);
-  group.add(termRoof);
+  termRoof.position.set(taxiSide * 215, 17, -120);
+  terminalGroup.add(termRoof);
 
   // Control Tower
   const towerShaft = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 6.2, 46, 12), termMat);
-  towerShaft.position.set(185, 23, 140);
+  towerShaft.position.set(taxiSide * 185, 23, 140);
   towerShaft.castShadow = true;
   const towerCab = new THREE.Mesh(new THREE.CylinderGeometry(9.5, 7.0, 8, 12), glassMat);
-  towerCab.position.set(185, 48, 140);
-  group.add(towerShaft, towerCab);
+  towerCab.position.set(taxiSide * 185, 48, 140);
+  terminalGroup.add(towerShaft, towerCab);
+  group.add(terminalGroup);
 
-  // Runway Edge & Approach Lights (InstancedMesh for high performance)
-  const lightGeo = new THREE.SphereGeometry(0.65, 6, 6);
-  const edgeLightMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-  const edgeCount = 70;
-  const edgeLights = new THREE.InstancedMesh(lightGeo, edgeLightMat, edgeCount);
   const dummy = new THREE.Object3D();
-  let idx = 0;
-  for (let i = 0; i < 35; i++) {
-    const z = -rwyLen * 0.48 + (i / 34) * rwyLen * 0.96;
-    for (const lx of [-rwyWidth * 0.52, rwyWidth * 0.52]) {
-      dummy.position.set(lx, 0.5, z);
-      dummy.updateMatrix();
-      edgeLights.setMatrixAt(idx++, dummy.matrix);
-    }
-  }
-  edgeLights.instanceMatrix.needsUpdate = true;
-  edgeLights.computeBoundingSphere();
-  group.add(edgeLights);
 
-  // PAPI Approach Lights (left of touchdown zone at approach end +Z)
-  for (let p = 0; p < 4; p++) {
-    const papiColor = p < 2 ? 0xef4444 : 0xffffff;
-    const papi = new THREE.Mesh(
-      new THREE.BoxGeometry(2.2, 1.2, 1.2),
-      new THREE.MeshBasicMaterial({ color: papiColor }),
-    );
-    papi.position.set(-rwyWidth * 0.5 - 14 - p * 5, 0.8, rwyLen * 0.34);
-    group.add(papi);
-  }
-
-  // Surrounding urban/hangar blocks around airport
+  // Surrounding urban/hangar blocks around airport (filtered clear of ALL runway strips)
   const cityGeo = new THREE.BoxGeometry(1, 1, 1);
-  const cityMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.78 });
-  const bldgCount = 65;
-  const cityInst = new THREE.InstancedMesh(cityGeo, cityMat, bldgCount);
-  for (let i = 0; i < bldgCount; i++) {
+  const cityMat = new THREE.MeshStandardMaterial({
+    color: 0x64748b,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 0,
+    roughness: 0.78,
+  });
+  const bldgPositions: Array<{ x: number; z: number; h: number; w: number }> = [];
+  const refRot = -(refHdg * DEG2RAD);
+  const cosR = Math.cos(refRot);
+  const sinR = Math.sin(refRot);
+  for (let i = 0; i < 85 && bldgPositions.length < 65; i++) {
     const side = i % 2 === 0 ? 1 : -1;
-    const bx = side * (320 + ((i * 97) % 1400));
-    const bz = -2200 + ((i * 313) % 4400);
-    const bh = 12 + ((i * 29) % 45);
-    const bw = 28 + ((i * 41) % 46);
-    dummy.position.set(bx, bh * 0.5, bz);
-    dummy.scale.set(bw, bh, bw);
-    dummy.updateMatrix();
-    cityInst.setMatrixAt(i, dummy.matrix);
+    const lx = side * (360 + ((i * 97) % 1600));
+    const lz = -2400 + ((i * 313) % 4800);
+    // Rotate candidate block from primary runway frame into airport cluster frame
+    const cx = lx * cosR - lz * sinR;
+    const cz = lx * sinR + lz * cosR;
+    if (isInsideAnyRunwayZone(cx, cz, strips, 120, 420)) continue;
+    bldgPositions.push({
+      x: cx,
+      z: cz,
+      h: 12 + ((i * 29) % 45),
+      w: 28 + ((i * 41) % 46),
+    });
   }
-  cityInst.instanceMatrix.needsUpdate = true;
-  cityInst.computeBoundingSphere();
-  group.add(cityInst);
+  if (bldgPositions.length > 0) {
+    const cityInst = new THREE.InstancedMesh(cityGeo, cityMat, bldgPositions.length);
+    for (let i = 0; i < bldgPositions.length; i++) {
+      const b = bldgPositions[i];
+      dummy.position.set(b.x, b.h * 0.5, b.z);
+      dummy.rotation.y = refRot;
+      dummy.scale.set(b.w, b.h, b.w);
+      dummy.updateMatrix();
+      cityInst.setMatrixAt(i, dummy.matrix);
+    }
+    cityInst.instanceMatrix.needsUpdate = true;
+    cityInst.computeBoundingSphere();
+    group.add(cityInst);
+  }
 
+  clusterMaterials.push({ rwyMats, taxiMat, termMat, glassMat, cityMat });
   return group;
 }
 
@@ -249,6 +386,13 @@ export interface WorldTerrainHandle {
   group: THREE.Group;
   getGroundHeightM: (x: number, z: number) => number;
   updateTerrainAroundAircraft: (lat: number, lon: number, tilesEnabled: boolean) => void;
+  setNightFactor: (nightFactor: number) => void;
+  updateRunwayLighting: (
+    nightFactor: number,
+    weatherBoost: number,
+    elapsedSec: number,
+    cameraWorldPos?: THREE.Vector3,
+  ) => void;
   dispose: () => void;
 }
 
@@ -261,6 +405,8 @@ export function createWorldTerrain(
   const group = new THREE.Group();
   const originLat = depAirport.lat;
   const originLon = depAirport.lon;
+  const clusterMaterials: AirportClusterMaterials[] = [];
+  const runwayLightings: RunwayLightingHandle[] = [];
 
   const depPos = latLonToWorldXZ(depAirport.lat, depAirport.lon, originLat, originLon);
   const arrPos = latLonToWorldXZ(arrAirport.lat, arrAirport.lon, originLat, originLon);
@@ -272,9 +418,9 @@ export function createWorldTerrain(
   const getGroundHeightM = (x: number, z: number): number => {
     const dDep = Math.hypot(x - depPos.x, z - depPos.z);
     const dArr = Math.hypot(x - arrPos.x, z - arrPos.z);
-    // Keep flat runway plateau within 3.8 km of airports
-    const depFlat = THREE.MathUtils.smoothstep(dDep, 3200, 6800);
-    const arrFlat = THREE.MathUtils.smoothstep(dArr, 3200, 6800);
+    // Keep flat runway plateau within 4.2 km of multi-runway airport centers
+    const depFlat = THREE.MathUtils.smoothstep(dDep, 4200, 7600);
+    const arrFlat = THREE.MathUtils.smoothstep(dArr, 4200, 7600);
     const flatBlend = Math.min(depFlat, arrFlat);
 
     const baseElev = dArr < dDep ? arrGroundY * (1 - arrFlat) : 0;
@@ -287,12 +433,35 @@ export function createWorldTerrain(
     return baseElev + Math.max(0, hill) * flatBlend;
   };
 
-  // Build Departure & Arrival Airport Clusters
-  const depCluster = buildAirportCluster(depAirport, originLat, originLon, maxAnisotropy, 0);
+  // Build Departure & Arrival Airport Clusters with all physical runways
+  const sameAirport = depAirport.icao === arrAirport.icao;
+  const depActiveRunways = sameAirport && arrAirport.runwayName !== depAirport.runwayName
+    ? [depAirport.runwayName, arrAirport.runwayName]
+    : [depAirport.runwayName];
+
+  const depCluster = buildAirportCluster(
+    depAirport,
+    originLat,
+    originLon,
+    maxAnisotropy,
+    0,
+    clusterMaterials,
+    runwayLightings,
+    depActiveRunways,
+  );
   group.add(depCluster);
 
-  if (arrAirport.icao !== depAirport.icao) {
-    const arrCluster = buildAirportCluster(arrAirport, originLat, originLon, maxAnisotropy, arrGroundY);
+  if (!sameAirport) {
+    const arrCluster = buildAirportCluster(
+      arrAirport,
+      originLat,
+      originLon,
+      maxAnisotropy,
+      arrGroundY,
+      clusterMaterials,
+      runwayLightings,
+      [arrAirport.runwayName],
+    );
     group.add(arrCluster);
   }
 
@@ -362,7 +531,7 @@ export function createWorldTerrain(
             map: fallbackTex,
             roughness: 0.92,
             metalness: 0.04,
-            color: isNight ? 0x334155 : 0xffffff,
+            color: currentTileTint.clone(),
           });
           const mesh = new THREE.Mesh(geo, mat);
           mesh.position.set(centerX, -0.15, centerZ);
@@ -414,10 +583,68 @@ export function createWorldTerrain(
     );
   };
 
-  // Initial tile pass at departure airport
+  const _tileDayCol = new THREE.Color(0xffffff);
+  const _tileNightCol = new THREE.Color(0x162238);
+  const _horizonDayCol = new THREE.Color(0x2c4232);
+  const _horizonNightCol = new THREE.Color(0x030710);
+  const _rwyDayCol = new THREE.Color(0xffffff);
+  const _rwyNightCol = new THREE.Color(0x475569);
+  const _taxiDayCol = new THREE.Color(0x333a45);
+  const _taxiNightCol = new THREE.Color(0x111722);
+  const _termDayCol = new THREE.Color(0xcbd5e1);
+  const _termNightCol = new THREE.Color(0x1e293b);
+  const _cityDayCol = new THREE.Color(0x64748b);
+  const _cityNightCol = new THREE.Color(0x0b1220);
+
+  let lastAppliedNight = -1;
+  const currentTileTint = new THREE.Color(isNight ? 0x162238 : 0xffffff);
+
+  const setNightFactor = (nightFactor: number) => {
+    const nf = THREE.MathUtils.clamp(nightFactor, 0, 1);
+    if (lastAppliedNight >= 0 && Math.abs(nf - lastAppliedNight) < 0.01) return;
+    lastAppliedNight = nf;
+
+    currentTileTint.copy(_tileDayCol).lerp(_tileNightCol, nf);
+    for (const entry of loadedTiles.values()) {
+      entry.mat.color.copy(currentTileTint);
+    }
+
+    horizonMat.color.copy(_horizonDayCol).lerp(_horizonNightCol, nf);
+
+    for (let i = 0; i < clusterMaterials.length; i++) {
+      const cm = clusterMaterials[i];
+      for (let r = 0; r < cm.rwyMats.length; r++) {
+        cm.rwyMats[r].color.copy(_rwyDayCol).lerp(_rwyNightCol, nf);
+      }
+      cm.taxiMat.color.copy(_taxiDayCol).lerp(_taxiNightCol, nf);
+      cm.termMat.color.copy(_termDayCol).lerp(_termNightCol, nf);
+      cm.glassMat.emissiveIntensity = THREE.MathUtils.lerp(0.25, 1.15, nf);
+      cm.cityMat.color.copy(_cityDayCol).lerp(_cityNightCol, nf);
+      cm.cityMat.emissiveIntensity = nf * 0.14;
+    }
+  };
+
+  const updateRunwayLighting = (
+    nightFactor: number,
+    weatherBoost: number,
+    elapsedSec: number,
+    cameraWorldPos?: THREE.Vector3,
+  ) => {
+    for (let i = 0; i < runwayLightings.length; i++) {
+      runwayLightings[i].update(nightFactor, weatherBoost, elapsedSec, cameraWorldPos);
+    }
+  };
+
+  // Initial tile pass & night shading at departure airport
+  group.updateMatrixWorld(true);
   updateTerrainAroundAircraft(depAirport.lat, depAirport.lon, true);
+  setNightFactor(isNight ? 1 : 0);
+  updateRunwayLighting(isNight ? 1 : 0, 0, 0);
 
   const dispose = () => {
+    for (let i = 0; i < runwayLightings.length; i++) {
+      runwayLightings[i].dispose();
+    }
     fallbackTex.dispose();
     for (const entry of loadedTiles.values()) {
       entry.mesh.geometry.dispose();
@@ -439,6 +666,8 @@ export function createWorldTerrain(
     group,
     getGroundHeightM,
     updateTerrainAroundAircraft,
+    setNightFactor,
+    updateRunwayLighting,
     dispose,
   };
 }

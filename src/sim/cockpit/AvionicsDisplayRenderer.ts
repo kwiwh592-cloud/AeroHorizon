@@ -7,7 +7,21 @@ import {
   FlightState,
   WeatherData,
 } from '../../types/aviation';
-import { AIRPORT_MAP, initialBearingDeg, haversineDistanceNm } from '../../data/aviationData';
+import {
+  AIRPORT_MAP,
+  getPhysicalRunwayStrips,
+  haversineDistanceNm,
+  initialBearingDeg,
+  resolveAirportWithRunway,
+} from '../../data/aviationData';
+import { collectEcamWarnings, renderUpperEcamEngine } from './ecamLowerRenderer';
+export {
+  collectEcamWarnings,
+  renderEcamControlPanelTexture,
+  renderLowerECAM,
+  resolveActiveEcamPage,
+  triggerEcamButton,
+} from './ecamLowerRenderer';
 
 export interface AvionicsTextures {
   pfdCanvas: HTMLCanvasElement;
@@ -19,6 +33,12 @@ export interface AvionicsTextures {
   ecamCanvas: HTMLCanvasElement;
   ecamCtx: CanvasRenderingContext2D;
   ecamTexture: THREE.CanvasTexture;
+  ecamLowerCanvas: HTMLCanvasElement;
+  ecamLowerCtx: CanvasRenderingContext2D;
+  ecamLowerTexture: THREE.CanvasTexture;
+  ecpCanvas: HTMLCanvasElement;
+  ecpCtx: CanvasRenderingContext2D;
+  ecpTexture: THREE.CanvasTexture;
   fcuCanvas: HTMLCanvasElement;
   fcuCtx: CanvasRenderingContext2D;
   fcuTexture: THREE.CanvasTexture;
@@ -94,6 +114,8 @@ export function createAvionicsTextures(maxAnisotropy: number): AvionicsTextures 
   const pfd = makeScreen(512, 512);
   const nd = makeScreen(512, 512);
   const ecam = makeScreen(512, 512);
+  const ecamLower = makeScreen(512, 512);
+  const ecp = makeScreen(512, 256);
   const fcu = makeScreen(512, 64);
   const mcdu = makeScreen(512, 512);
   const efb = makeScreen(256, 256);
@@ -113,6 +135,12 @@ export function createAvionicsTextures(maxAnisotropy: number): AvionicsTextures 
     ecamCanvas: ecam.canvas,
     ecamCtx: ecam.ctx,
     ecamTexture: ecam.tex,
+    ecamLowerCanvas: ecamLower.canvas,
+    ecamLowerCtx: ecamLower.ctx,
+    ecamLowerTexture: ecamLower.tex,
+    ecpCanvas: ecp.canvas,
+    ecpCtx: ecp.ctx,
+    ecpTexture: ecp.tex,
     fcuCanvas: fcu.canvas,
     fcuCtx: fcu.ctx,
     fcuTexture: fcu.tex,
@@ -139,6 +167,8 @@ export function createAvionicsTextures(maxAnisotropy: number): AvionicsTextures 
       pfd.tex.dispose();
       nd.tex.dispose();
       ecam.tex.dispose();
+      ecamLower.tex.dispose();
+      ecp.tex.dispose();
       fcu.tex.dispose();
       mcdu.tex.dispose();
       efb.tex.dispose();
@@ -1771,8 +1801,12 @@ export function renderPFD(
   ctx.closePath();
   ctx.stroke();
 
-  // Magenta ILS Course Dagger (+) on heading tape
-  const crsTarget = arrAirport ? arrAirport.runwayHeadingDeg : state.targetHeadingDeg;
+  // 8. Bottom-Left ILS / DME Info Block & Course Dagger
+  const baseArr = (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport;
+  const effectiveArr = baseArr
+    ? resolveAirportWithRunway(baseArr, state.fms?.arrivalRunway)
+    : undefined;
+  const crsTarget = state.fms?.ilsCourseDeg ?? (effectiveArr ? effectiveArr.runwayHeadingDeg : state.targetHeadingDeg);
   const crsErr = ((crsTarget - hdgDeg + 540) % 360) - 180;
   if (Math.abs(crsErr) < 26) {
     const crsX = cx + crsErr * pxPerDeg;
@@ -1786,8 +1820,6 @@ export function renderPFD(
     ctx.stroke();
   }
 
-  // 8. Bottom-Left ILS / DME Info Block
-  const effectiveArr = (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport;
   const ilsIdent = effectiveArr ? `I${effectiveArr.icao.slice(1)}` : 'ILS';
   const ilsFreq = state.fms?.ilsFreq || (effectiveArr ? effectiveArr.ilsFreq : '108.70');
   ctx.font = '700 16px "JetBrains Mono", monospace';
@@ -1883,8 +1915,14 @@ export function renderND(
   ctx.stroke();
   ctx.restore();
 
-  const effectiveDep = (state.fms?.departureIcao && AIRPORT_MAP[state.fms.departureIcao]) || depAirport;
-  const effectiveArr = (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport;
+  const effectiveDep = resolveAirportWithRunway(
+    (state.fms?.departureIcao && AIRPORT_MAP[state.fms.departureIcao]) || depAirport,
+    state.fms?.departureRunway,
+  );
+  const effectiveArr = resolveAirportWithRunway(
+    (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport,
+    state.fms?.arrivalRunway,
+  );
   const routeWpts = state.fms?.waypoints?.length ? state.fms.waypoints : schedule.waypoints;
   const nextWp = routeWpts[Math.min(state.activeWaypointIndex, Math.max(0, routeWpts.length - 1))];
   ctx.textAlign = 'right';
@@ -2260,9 +2298,15 @@ export function renderECAM(
   schedule?: FlightSchedule,
   depAirport?: Airport,
   arrAirport?: Airport,
+  weather?: WeatherData,
 ): void {
   if (!state.batteryOn || !state.avionicsOn) {
     drawOffScreen(ctx, aircraft.manufacturer === 'Boeing' ? 'EICAS' : 'ECAM');
+    return;
+  }
+  if (!isB787Check(aircraft) && state.ecamUpperBrightness <= 0.02) {
+    ctx.fillStyle = '#030508';
+    ctx.fillRect(0, 0, 512, 512);
     return;
   }
 
@@ -2511,12 +2555,25 @@ export function renderECAM(
     ctx.fillStyle = '#38bdf8';
     ctx.fillText('EGT', 332, 208);
 
-    // Fuel Flow & Total FOB under EGT dials
+    // Fuel Flow, Total FOB, APU & Bleed Duct PSI under EGT dials
     ctx.fillStyle = '#38bdf8';
     ctx.font = '600 10px "JetBrains Mono", monospace';
     ctx.textAlign = 'left';
-    ctx.fillText(`FF ${Math.round(state.fuelFlowKgH)} KG/H`, 264, 240);
-    ctx.fillText(`FOB ${(state.fuelKg / 1000).toFixed(1)} T`, 264, 258);
+    ctx.fillText(`FF ${Math.round(state.fuelFlowKgH)} KG/H`, 264, 236);
+    ctx.fillText(`FOB ${(state.fuelKg / 1000).toFixed(1)} T`, 264, 252);
+
+    ctx.strokeStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(264, 266);
+    ctx.lineTo(398, 266);
+    ctx.stroke();
+
+    ctx.fillStyle = state.eng1StarterOn || state.eng1N2 > 1 ? '#38bdf8' : '#64748b';
+    ctx.fillText(`N2  ${state.eng1N2.toFixed(0)}% / ${state.eng2N2.toFixed(0)}%`, 264, 282);
+    ctx.fillStyle = state.apuAvail ? '#22c55e' : state.apuStartSwitch ? '#f59e0b' : '#64748b';
+    ctx.fillText(`APU ${Math.round(state.apuN1)}% ${state.apuAvail ? 'AVAIL' : state.apuStartSwitch ? 'STRT' : 'OFF'}`, 264, 298);
+    ctx.fillStyle = state.ductPressurePsi >= 24 ? '#22c55e' : state.ductPressurePsi > 0 ? '#f59e0b' : '#64748b';
+    ctx.fillText(`BLEED ${Math.round(state.ductPressurePsi)} PSI`, 264, 314);
 
     // Right Caution / Memo List (like Image 2)
     ctx.textAlign = 'left';
@@ -2527,12 +2584,24 @@ export function renderECAM(
     } else if (state.overspeedWarning) {
       ctx.fillStyle = '#ef4444';
       ctx.fillText('OVERSPEED', 410, 42);
+    } else if (!state.eng1Running || !state.eng2Running) {
+      ctx.fillStyle = '#eab308';
+      ctx.fillText(
+        !state.eng1Running && !state.eng2Running ? 'ENG SHUTDOWN' : !state.eng1Running ? 'ENG 1 OFF' : 'ENG 2 OFF',
+        408,
+        36,
+      );
     } else {
       ctx.fillStyle = '#eab308';
       ctx.fillText('LANDING ALT', 416, 36);
     }
 
     const b787Memos: string[] = [];
+    if (state.eng1StarterOn || state.eng2StarterOn) {
+      b787Memos.push(`START VLV ${state.eng1StarterOn ? '1' : ''}${state.eng2StarterOn ? '2' : ''}`);
+    }
+    if (state.apuAvail) b787Memos.push('APU RUNNING');
+    if (!state.packsOn) b787Memos.push('PACKS L+R OFF');
     if (state.parkingBrake) b787Memos.push('PARK BRAKE SET');
     if (state.spoilersArmed) b787Memos.push('SPLRS ARMED');
     if (state.reverseThrust) b787Memos.push('REV THRUST');
@@ -2594,6 +2663,11 @@ export function renderECAM(
     return;
   }
 
+  if (!isBoeing) {
+    renderUpperEcamEngine(ctx, state, aircraft, weather);
+    return;
+  }
+
   ctx.fillStyle = '#05080f';
   ctx.fillRect(0, 0, W, H);
 
@@ -2622,10 +2696,17 @@ export function renderECAM(
   drawEngineDial(ctx, 136, 265, 'ENG 1 EGT', state.eng1Egt, 950, '°', state.eng1Running, 880);
   drawEngineDial(ctx, 376, 265, 'ENG 2 EGT', state.eng2Egt, 950, '°', state.eng2Running, 880);
 
-  // Center Fuel Flow & Thrust
+  // Center N2 %, Fuel Flow & Thrust
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 12px "JetBrains Mono", monospace';
   ctx.textAlign = 'center';
+  ctx.fillText('N2 %', 256, 120);
+  ctx.fillStyle = state.eng1StarterOn || state.eng2StarterOn ? '#38bdf8' : '#22c55e';
+  ctx.font = '700 15px "JetBrains Mono", monospace';
+  ctx.fillText(`${Math.round(state.eng1N2)} / ${Math.round(state.eng2N2)}`, 256, 140);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 12px "JetBrains Mono", monospace';
   ctx.fillText('FF KG/H', 256, 185);
   ctx.fillStyle = '#22c55e';
   ctx.font = '700 16px "JetBrains Mono", monospace';
@@ -2633,10 +2714,10 @@ export function renderECAM(
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 12px "JetBrains Mono", monospace';
-  ctx.fillText('THR KN', 256, 240);
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillText('BLEED PSI', 256, 240);
+  ctx.fillStyle = state.ductPressurePsi >= 24 ? '#22c55e' : state.ductPressurePsi > 0 ? '#f59e0b' : '#64748b';
   ctx.font = '700 16px "JetBrains Mono", monospace';
-  ctx.fillText(state.thrustKn.toFixed(1), 256, 260);
+  ctx.fillText(`${Math.round(state.ductPressurePsi)} PSI`, 256, 260);
 
   // Divider
   ctx.strokeStyle = '#334155';
@@ -2677,37 +2758,51 @@ export function renderECAM(
     ctx.fill();
   }
 
-  // Right Memo Column (Warnings & States)
+  // Right Memo Column (Warnings & States synced with ECAM Control Panel CLR/RCL/EMER CANC/T.O CONFIG)
   ctx.textAlign = 'left';
-  ctx.font = '700 14px "JetBrains Mono", monospace';
-  const memos: Array<{ text: string; color: string }> = [];
-  if (state.stallWarning) memos.push({ text: 'STALL WARNING', color: '#ef4444' });
-  if (state.overspeedWarning) memos.push({ text: 'OVERSPEED VMO', color: '#ef4444' });
+  ctx.font = '700 13px "JetBrains Mono", monospace';
+  const rawWarnings = collectEcamWarnings(state).filter(
+    (item) => !state.ecamClearedMsgs.includes(item.id),
+  );
+  const memos: Array<{ text: string; color: string }> = rawWarnings.map((w) => ({
+    text: w.text,
+    color: w.color,
+  }));
+  if (state.ecamEmerCancel) {
+    memos.unshift({ text: 'EMER CANCEL ACTIVE', color: '#fb7185' });
+  }
   if (state.fms && state.fms.extraFuelKg < 0) {
     memos.push({ text: 'FUEL RSV LOW', color: '#f59e0b' });
   }
-  if (state.parkingBrake) memos.push({ text: 'PARK BRK ON', color: '#22c55e' });
-  if (state.spoilersDetent > 0.05) memos.push({ text: 'SPEEDBRAKE EXT', color: '#eab308' });
   if (state.spoilersArmed) memos.push({ text: 'GND SPLRS ARMED', color: '#38bdf8' });
-  if (state.reverseThrust) memos.push({ text: 'REV THRUST', color: '#eab308' });
-  if (state.landingLights) memos.push({ text: 'LDG LT ON', color: '#22c55e' });
   if (memos.length === 0) memos.push({ text: 'ALL SYSTEMS NORM', color: '#22c55e' });
 
   memos.slice(0, 5).forEach((m, i) => {
     ctx.fillStyle = m.color;
-    ctx.fillText(m.text, 295, 366 + i * 26);
+    ctx.fillText(m.text, 286, 366 + i * 24);
   });
 
-  // Footer aero summary
+  // Footer aero & APU summary
   ctx.fillStyle = '#0f172a';
   ctx.fillRect(10, H - 36, W - 20, 26);
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 12px "JetBrains Mono", monospace';
   ctx.fillText(
-    `AOA ${state.aoaDeg.toFixed(1)}°  ·  G-LOAD ${state.gForce.toFixed(2)}G  ·  LIFT ${state.liftKn.toFixed(0)}KN`,
+    `APU ${Math.round(state.apuN1)}% (${Math.round(state.apuEgt)}°C)  ·  PUMPS ${state.fuelPumpsOn ? 'ON' : 'OFF'}  ·  X-BLD ${state.crossBleedOpen ? 'OPEN' : 'SHUT'}`,
     20,
     H - 18,
   );
+
+  // Upper ECAM Brightness Dimming
+  const upperBrt = THREE.MathUtils.clamp(state.ecamUpperBrightness, 0, 1);
+  if (upperBrt < 0.99) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${(1 - upperBrt).toFixed(2)})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function isB787Check(aircraft: AircraftSpec): boolean {
+  return aircraft.id === AircraftId.B787;
 }
 
 export function renderFcuGlareshield(
@@ -2886,7 +2981,21 @@ export function renderMcduMiniScreen(
 
     // Hydraulic & Elec bars
     const rows = [
-      { label: 'ELEC GEN L/R', val: state.eng1Running || state.eng2Running ? 'ON / 115V' : 'BATT ONLY', ok: state.eng1Running || state.eng2Running },
+      {
+        label: 'ELEC GEN L/R',
+        val:
+          state.eng1Running || state.eng2Running
+            ? 'ON / 115V'
+            : state.apuGenOn
+              ? 'APU GEN 115V'
+              : 'BATT ONLY',
+        ok: state.eng1Running || state.eng2Running || state.apuGenOn,
+      },
+      {
+        label: 'PNEU BLEED PSI',
+        val: `${Math.round(state.ductPressurePsi)} PSI · ${state.packsOn ? 'PACKS ON' : 'PACKS OFF'}`,
+        ok: state.ductPressurePsi >= 24,
+      },
       { label: 'HYD L / C / R', val: '3000 PSI', ok: true },
       { label: 'CABIN ALT', val: `${Math.round(Math.min(7800, state.altitudeFt * 0.18))} FT`, ok: true },
       { label: 'BRAKES TEMP', val: state.parkingBrake ? 'PARK SET' : 'NORM 0.4', ok: true },
@@ -3000,7 +3109,13 @@ export function renderEfbChart(
   // Header strip
   ctx.fillStyle = '#1e293b';
   ctx.fillRect(0, 0, W, 32);
-  const focusAp = state.distanceToDestNm < 40 ? arrAirport : depAirport;
+  const focusIsArr = state.distanceToDestNm < 40;
+  const focusAp = resolveAirportWithRunway(
+    focusIsArr
+      ? (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport
+      : (state.fms?.departureIcao && AIRPORT_MAP[state.fms.departureIcao]) || depAirport,
+    focusIsArr ? state.fms?.arrivalRunway : state.fms?.departureRunway,
+  );
   ctx.fillStyle = '#f8fafc';
   ctx.font = '700 12px "JetBrains Mono", monospace';
   ctx.textAlign = 'left';
@@ -3042,21 +3157,43 @@ export function renderEfbChart(
   ctx.lineTo(182, 160);
   ctx.stroke();
 
-  // Main Runway rotated by runwayHeadingDeg
-  ctx.save();
-  ctx.translate(128, 134);
-  ctx.rotate((focusAp.runwayHeadingDeg * Math.PI) / 180);
-  ctx.fillStyle = '#334155';
-  ctx.fillRect(-10, -84, 20, 168);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([7, 5]);
-  ctx.beginPath();
-  ctx.moveTo(0, -76);
-  ctx.lineTo(0, 76);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.restore();
+  // Render all physical airport runways scaled cleanly to fit 168px viewport span
+  const strips = getPhysicalRunwayStrips(focusAp);
+  let maxExtentM = 2000;
+  for (const strip of strips) {
+    const ext = Math.hypot(strip.offsetEastM, strip.offsetNorthM) + strip.primary.lengthM * 0.5;
+    if (ext > maxExtentM) maxExtentM = ext;
+  }
+  const pxPerMeter = 84 / maxExtentM;
+
+  for (const strip of strips) {
+    const isActive =
+      strip.primary.id === focusAp.runwayName || strip.reciprocal?.id === focusAp.runwayName;
+    const lenPx = Math.max(46, strip.primary.lengthM * pxPerMeter);
+    const widthPx = Math.max(7, Math.min(18, strip.widthM * pxPerMeter * 3.5));
+    const cxRwy = 128 + strip.offsetEastM * pxPerMeter;
+    const cyRwy = 134 - strip.offsetNorthM * pxPerMeter;
+
+    ctx.save();
+    ctx.translate(cxRwy, cyRwy);
+    ctx.rotate((strip.primary.headingDeg * Math.PI) / 180);
+    ctx.fillStyle = isActive ? '#0f172a' : '#475569';
+    ctx.fillRect(-widthPx * 0.5, -lenPx * 0.5, widthPx, lenPx);
+    if (isActive) {
+      ctx.strokeStyle = '#0284c7';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-widthPx * 0.5, -lenPx * 0.5, widthPx, lenPx);
+    }
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = isActive ? 1.5 : 1;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, -lenPx * 0.45);
+    ctx.lineTo(0, lenPx * 0.45);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
 
   // Ownship magenta triangle
   ctx.save();
@@ -3086,107 +3223,222 @@ export function renderEfbChart(
 export function renderOverheadPanelMap(
   ctx: CanvasRenderingContext2D,
   state: FlightState,
+  aircraft?: AircraftSpec,
 ): void {
   const W = 512;
   const H = 512;
-  ctx.fillStyle = '#232931';
+  const isAirbus = aircraft?.manufacturer === 'Airbus';
+  ctx.fillStyle = isAirbus ? '#2b3644' : '#232931';
   ctx.fillRect(0, 0, W, H);
 
   const pwr = state.batteryOn;
 
   const drawSection = (x: number, y: number, w: number, h: number, title: string) => {
-    ctx.strokeStyle = '#cbd5e1';
+    ctx.fillStyle = isAirbus ? '#222b36' : '#1b2028';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#94a3b8';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = '#232931';
-    ctx.fillRect(x + w / 2 - title.length * 4.2 - 6, y - 8, title.length * 8.4 + 12, 16);
+
+    ctx.fillStyle = isAirbus ? '#2b3644' : '#232931';
+    const titleW = Math.min(w - 14, title.length * 7.8 + 14);
+    ctx.fillRect(x + w / 2 - titleW / 2, y - 8, titleW, 15);
     ctx.fillStyle = '#e2e8f0';
     ctx.font = '700 11px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(title, x + w / 2, y + 4);
+    ctx.fillText(title, x + w / 2, y + 3);
   };
 
-  const drawButtonGrid = (
-    x: number,
-    y: number,
-    cols: number,
-    rows: number,
-    gapX: number,
-    gapY: number,
-    amberMask: boolean[] = [],
-    whiteMask: boolean[] = [],
+  const drawSwitchSlot = (
+    cx: number,
+    cy: number,
+    label: string,
+    statusText: string,
+    statusColor: string,
+    active = true,
   ) => {
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const idx = r * cols + c;
-        const bx = x + c * gapX;
-        const by = y + r * gapY;
-        ctx.fillStyle = '#11161d';
-        ctx.fillRect(bx, by, 26, 20);
-        ctx.strokeStyle = '#64748b';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(bx, by, 26, 20);
+    // Silkscreen title strictly above 3D pushbutton footprint
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, cx, cy - 26);
 
-        if (pwr && amberMask[idx]) {
-          ctx.fillStyle = '#f59e0b';
-          ctx.fillRect(bx + 3, by + 3, 20, 6);
-        } else if (pwr && whiteMask[idx]) {
-          ctx.fillStyle = '#e2e8f0';
-          ctx.fillRect(bx + 3, by + 11, 20, 5);
-        }
-      }
-    }
+    // Subtle socket frame behind the 3D switch
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - 18, cy - 15, 36, 30);
+
+    // Illuminated annunciator bar below switch
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - 26, cy + 20, 52, 16);
+    ctx.strokeStyle = pwr && active ? statusColor : '#334155';
+    ctx.strokeRect(cx - 26, cy + 20, 52, 16);
+    ctx.fillStyle = pwr ? statusColor : '#475569';
+    ctx.font = '700 9px "JetBrains Mono", monospace';
+    ctx.fillText(pwr ? statusText : 'NO PWR', cx, cy + 31);
   };
 
-  // Top Row: IRS | WINDOW HEAT | ENGINE | CARGO TEMP
-  drawSection(12, 18, 114, 108, 'IRS');
-  drawButtonGrid(26, 40, 2, 2, 46, 36, [!state.avionicsOn], [true, true, true, true]);
-
-  drawSection(134, 18, 120, 108, 'WINDOW HEAT');
-  drawButtonGrid(148, 42, 3, 2, 34, 34, [], [true, true, true, true, true, true]);
-
-  drawSection(262, 18, 122, 108, 'ENGINE');
-  drawButtonGrid(278, 42, 2, 2, 54, 34, [!state.eng1Running, !state.eng2Running], [true, true]);
-
-  drawSection(392, 18, 108, 108, 'CARGO TEMP');
-  drawButtonGrid(410, 44, 2, 2, 42, 34, [], [true, true]);
-
-  // Mid Row: ELECTRICAL | HYDRAULIC | FUEL JETTISON & PUMPS | AIR CONDITIONING
-  drawSection(12, 140, 114, 210, 'ELEC');
-  drawButtonGrid(
-    24,
-    166,
-    2,
-    4,
-    48,
-    42,
-    [!state.batteryOn, !state.avionicsOn, !state.eng1Running, !state.eng2Running],
-    [true, true, true, true, true, true, true, true],
+  // --- ROW 1 (cy: 16..148): ELEC | APU | FUEL ---
+  drawSection(12, 16, 154, 132, 'ELEC POWER');
+  drawSwitchSlot(54, 84, 'BAT', state.batteryOn ? 'ON' : 'OFF', state.batteryOn ? '#38bdf8' : '#f59e0b');
+  drawSwitchSlot(
+    124,
+    84,
+    'EXT / BUS',
+    state.avionicsOn ? 'ON' : 'OFF',
+    state.avionicsOn ? '#38bdf8' : '#94a3b8',
   );
 
-  drawSection(134, 140, 120, 210, 'HYDRAULIC');
-  drawButtonGrid(148, 166, 3, 4, 34, 42, [!state.eng1Running, false, !state.eng2Running], [true, true, true, true, true, true]);
+  drawSection(174, 16, 166, 132, 'APU CONTROL');
+  drawSwitchSlot(
+    218,
+    84,
+    'MASTER',
+    state.apuMasterOn ? 'ON' : 'OFF',
+    state.apuMasterOn ? '#38bdf8' : '#94a3b8',
+  );
+  drawSwitchSlot(
+    296,
+    84,
+    'START',
+    state.apuAvail ? 'AVAIL' : state.apuStartSwitch ? 'ON' : 'OFF',
+    state.apuAvail ? '#22c55e' : state.apuStartSwitch ? '#f59e0b' : '#94a3b8',
+  );
+  ctx.textAlign = 'center';
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = pwr ? (state.apuAvail ? '#22c55e' : state.apuN1 > 1 ? '#f59e0b' : '#94a3b8') : '#475569';
+  ctx.fillText(`N1 ${Math.round(state.apuN1)}%  ·  EGT ${Math.round(state.apuEgt)}°`, 257, 138);
 
-  drawSection(262, 140, 122, 210, 'FUEL');
-  drawButtonGrid(278, 166, 2, 4, 54, 42, [false, false, !state.eng1Running], [true, true, true, true, true, true]);
+  drawSection(348, 16, 152, 132, 'FUEL PUMPS');
+  drawSwitchSlot(
+    424,
+    84,
+    'L / C / R PUMPS',
+    state.fuelPumpsOn ? 'ON' : 'OFF',
+    state.fuelPumpsOn ? '#22c55e' : '#f59e0b',
+  );
+  ctx.textAlign = 'center';
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = pwr ? '#38bdf8' : '#475569';
+  ctx.fillText(`FOB ${(state.fuelKg / 1000).toFixed(1)} T`, 424, 138);
 
-  drawSection(392, 140, 108, 210, 'AIR COND');
-  drawButtonGrid(408, 166, 2, 4, 44, 42, [], [true, true, true, true, true, true]);
+  // --- ROW 2 (cy: 162..338): BLEED / AIR COND | ENG START ---
+  drawSection(12, 162, 240, 176, 'AIR / BLEED PNEU');
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(24, 180, 216, 24);
+  ctx.strokeStyle = pwr && state.ductPressurePsi >= 24 ? '#22c55e' : '#475569';
+  ctx.strokeRect(24, 180, 216, 24);
+  ctx.fillStyle = pwr
+    ? state.ductPressurePsi >= 24
+      ? '#22c55e'
+      : state.ductPressurePsi > 0
+        ? '#f59e0b'
+        : '#94a3b8'
+    : '#475569';
+  ctx.font = '700 11px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    `DUCT ${Math.round(state.ductPressurePsi)} PSI  ${state.ductPressurePsi >= 24 ? '(START OK)' : '(NEED ≥24)'}`,
+    132,
+    196,
+  );
 
-  // Bottom Row: ANTI-ICE | EXTERIOR LIGHTS
-  drawSection(12, 366, 242, 130, 'WING / ENG ANTI-ICE & WIPER');
-  drawButtonGrid(32, 394, 5, 2, 42, 44, [], [true, true, true, true, true]);
+  drawSwitchSlot(
+    56,
+    266,
+    'APU BLD',
+    state.apuBleedOn ? (state.apuAvail ? 'OPEN' : 'WAIT') : 'SHUT',
+    state.apuBleedOn ? (state.apuAvail ? '#22c55e' : '#f59e0b') : '#94a3b8',
+  );
+  drawSwitchSlot(
+    132,
+    266,
+    'X-BLEED',
+    state.crossBleedOpen ? 'OPEN' : 'SHUT',
+    state.crossBleedOpen ? '#38bdf8' : '#94a3b8',
+  );
+  drawSwitchSlot(
+    208,
+    266,
+    'PACKS',
+    state.packsOn ? 'ON' : 'OFF',
+    state.packsOn ? '#22c55e' : '#f59e0b',
+  );
 
-  drawSection(262, 366, 238, 130, 'EXTERIOR LIGHTS');
-  drawButtonGrid(
-    282,
-    394,
-    4,
-    2,
-    52,
-    44,
-    [state.landingLights, state.strobeLights, state.taxiLights, false],
-    [true, true, true, true, true, true, true, true],
+  ctx.textAlign = 'center';
+  ctx.font = '600 9px "JetBrains Mono", monospace';
+  ctx.fillStyle = !state.packsOn ? '#22c55e' : '#f59e0b';
+  ctx.fillText(
+    !state.packsOn ? 'PACKS OFF FOR ENGINE START' : 'TURN PACKS OFF TO BOOST BLEED PSI',
+    132,
+    326,
+  );
+
+  drawSection(260, 162, 240, 176, 'ENGINES / STARTER');
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(272, 180, 216, 24);
+  ctx.strokeStyle = '#334155';
+  ctx.strokeRect(272, 180, 216, 24);
+  ctx.fillStyle = pwr ? '#e2e8f0' : '#475569';
+  ctx.font = '700 11px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(`N2: ${Math.round(state.eng1N2)}%  |  N2: ${Math.round(state.eng2N2)}%`, 380, 196);
+
+  drawSwitchSlot(
+    324,
+    266,
+    'ENG 1 STRT',
+    state.eng1Running ? 'RUN' : state.eng1StarterOn ? 'CRANK' : 'NORM',
+    state.eng1Running ? '#22c55e' : state.eng1StarterOn ? '#38bdf8' : '#94a3b8',
+  );
+  drawSwitchSlot(
+    436,
+    266,
+    'ENG 2 STRT',
+    state.eng2Running ? 'RUN' : state.eng2StarterOn ? 'CRANK' : 'NORM',
+    state.eng2Running ? '#22c55e' : state.eng2StarterOn ? '#38bdf8' : '#94a3b8',
+  );
+  ctx.textAlign = 'center';
+  ctx.font = '600 9px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#38bdf8';
+  ctx.fillText('PEDESTAL FUEL ON AT N2 ≥ 18%', 380, 326);
+
+  // --- ROW 3 (cy: 352..498): CHECKLIST SUMMARY | EXTERIOR LIGHTS ---
+  drawSection(12, 352, 224, 144, 'START SEQUENCE');
+  const checks = [
+    { ok: state.batteryOn && state.avionicsOn && state.fuelPumpsOn, txt: '1. BAT + BUS + FUEL PUMPS' },
+    { ok: state.apuAvail, txt: `2. APU MSTR + START (${Math.round(state.apuN1)}%)` },
+    { ok: state.apuBleedOn && state.crossBleedOpen && !state.packsOn, txt: '3. APU BLD + X-BLD + PACK OFF' },
+    { ok: state.eng1Running && state.eng2Running, txt: '4. STRT ENG (≥18%) -> FUEL' },
+  ];
+  ctx.textAlign = 'left';
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  checks.forEach((c, idx) => {
+    ctx.fillStyle = c.ok ? '#22c55e' : '#94a3b8';
+    ctx.fillText(`${c.ok ? '[✓]' : '[ ]'} ${c.txt}`, 22, 392 + idx * 24);
+  });
+
+  drawSection(244, 352, 256, 144, 'EXTERIOR LIGHTS');
+  drawSwitchSlot(
+    292,
+    422,
+    'LANDING',
+    state.landingLights ? 'ON' : 'OFF',
+    state.landingLights ? '#fef08a' : '#94a3b8',
+  );
+  drawSwitchSlot(
+    372,
+    422,
+    'STROBE',
+    state.strobeLights ? 'ON' : 'OFF',
+    state.strobeLights ? '#fef08a' : '#94a3b8',
+  );
+  drawSwitchSlot(
+    452,
+    422,
+    'TAXI',
+    state.taxiLights ? 'ON' : 'OFF',
+    state.taxiLights ? '#fef08a' : '#94a3b8',
   );
 }
 
@@ -3211,8 +3463,12 @@ export function renderTcpPanel(
     return;
   }
 
-  const effectiveArr = (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport;
+  const effectiveArr = resolveAirportWithRunway(
+    (state.fms?.arrivalIcao && AIRPORT_MAP[state.fms.arrivalIcao]) || arrAirport,
+    state.fms?.arrivalRunway,
+  );
   const ilsFreq = state.fms?.ilsFreq || effectiveArr.ilsFreq || '110.30';
+  const ilsCrs = Math.round(state.fms?.ilsCourseDeg ?? effectiveArr.runwayHeadingDeg);
 
   ctx.textAlign = 'left';
   ctx.font = '700 13px "JetBrains Mono", monospace';
@@ -3229,7 +3485,7 @@ export function renderTcpPanel(
   ctx.fillStyle = '#22c55e';
   ctx.fillText('124.850  132.400', W - 14, 60);
   ctx.fillStyle = '#e879f9';
-  ctx.fillText(`${ilsFreq} / ${effectiveArr.runwayHeadingDeg}°`, W - 14, 92);
+  ctx.fillText(`${ilsFreq} / ${String(ilsCrs).padStart(3, '0')}°`, W - 14, 92);
   ctx.fillStyle = '#e2e8f0';
   ctx.fillText('2000 TA/RA', W - 14, 116);
 }

@@ -49,6 +49,94 @@ function buildMetarString(
   return `${icao} AUTO ${dirStr}${spdStr}KT ${visStr} ${wxTag}${cloudTag} ${tStr}/${dewStr} ${qnhStr}`;
 }
 
+export interface CustomWeatherParams {
+  timeOfDayHours: number; // 0 to 24
+  windSpeedKts: number; // 0 to 60
+  windDirectionDeg: number; // 0 to 360
+  cloudCoverPct: number; // 0 to 100
+  precipitationMm: number; // 0 to 20
+  visibilityKm: number; // 0.4 to 40
+  turbulencePct: number; // 0 to 100
+  temperatureC: number; // -20 to 45
+  pressureHpa: number; // 975 to 1040
+  thunderstorm: boolean;
+}
+
+export function extractCustomParams(weather: WeatherData): CustomWeatherParams {
+  return {
+    timeOfDayHours: weather.timeOfDayHours,
+    windSpeedKts: Math.round(weather.windSpeedKts),
+    windDirectionDeg: Math.round(((weather.windDirectionDeg % 360) + 360) % 360),
+    cloudCoverPct: Math.round(weather.cloudCoverPct),
+    precipitationMm: Number(weather.precipitationMm.toFixed(1)),
+    visibilityKm: Number(Math.max(0.4, Math.min(40, weather.visibilityKm)).toFixed(1)),
+    turbulencePct: Math.round(Math.max(0, Math.min(1, weather.turbulenceLevel)) * 100),
+    temperatureC: Math.round(weather.temperatureC),
+    pressureHpa: Math.round(weather.pressureHpa),
+    thunderstorm: weather.weatherCode >= 95,
+  };
+}
+
+export function buildCustomWeather(
+  params: CustomWeatherParams,
+  airport: Airport,
+  lang: AppLanguage = 'vi',
+): WeatherData {
+  const windDir = ((Math.round(params.windDirectionDeg) % 360) + 360) % 360;
+  const windKts = Math.max(0, Math.min(60, Math.round(params.windSpeedKts)));
+  const cloudPct = Math.max(0, Math.min(100, Math.round(params.cloudCoverPct)));
+  const precipMm = Math.max(0, Math.min(20, Number(params.precipitationMm.toFixed(1))));
+  const visKm = Math.max(0.4, Math.min(40, Number(params.visibilityKm.toFixed(1))));
+  const tempC = Math.max(-20, Math.min(45, Math.round(params.temperatureC)));
+  const qnhHpa = Math.max(975, Math.min(1040, Math.round(params.pressureHpa)));
+  const timeOfDayHours = Math.max(0, Math.min(24, Number(params.timeOfDayHours.toFixed(2))));
+  const turbulenceLevel = Math.max(0, Math.min(1, params.turbulencePct / 100));
+
+  const weatherCode = params.thunderstorm
+    ? 95
+    : precipMm > 5
+      ? 65
+      : precipMm > 0.2
+        ? 61
+        : visKm < 2.2
+          ? 45
+          : cloudPct >= 70
+            ? 3
+            : cloudPct >= 25
+              ? 2
+              : 0;
+
+  const customLabel = lang === 'en' ? 'Custom' : 'Tùy chỉnh';
+  const desc = describeWmoCode(weatherCode, lang);
+
+  return {
+    preset: WeatherPreset.CUSTOM,
+    source: 'preset',
+    stationLabel: `${airport.icao} · ${customLabel}`,
+    temperatureC: tempC,
+    windSpeedKts: windKts,
+    windDirectionDeg: windDir,
+    pressureHpa: qnhHpa,
+    cloudCoverPct: cloudPct,
+    precipitationMm: precipMm,
+    visibilityKm: visKm,
+    turbulenceLevel,
+    timeOfDayHours,
+    weatherCode,
+    conditionText: `${customLabel} · ${desc}`,
+    metarRaw: buildMetarString(
+      airport.icao,
+      windDir,
+      windKts,
+      visKm,
+      cloudPct,
+      params.thunderstorm ? Math.max(6, precipMm) : precipMm,
+      tempC,
+      qnhHpa,
+    ),
+  };
+}
+
 export function getPresetWeather(
   preset: WeatherPreset,
   airport: Airport,
@@ -196,6 +284,23 @@ export function getPresetWeather(
             : 'Bay đêm · Đèn đường băng & Đô thị',
         metarRaw: buildMetarString(airport.icao, airport.runwayHeadingDeg, 7, 30, 20, 0, 20, 1016),
       };
+    case WeatherPreset.CUSTOM:
+      return buildCustomWeather(
+        {
+          timeOfDayHours: 15.0,
+          windSpeedKts: 14,
+          windDirectionDeg: (airport.runwayHeadingDeg + 25) % 360,
+          cloudCoverPct: 45,
+          precipitationMm: 0,
+          visibilityKm: 18,
+          turbulencePct: 20,
+          temperatureC: 24,
+          pressureHpa: 1013,
+          thunderstorm: false,
+        },
+        airport,
+        lang,
+      );
     case WeatherPreset.LIVE:
     default:
       return getPresetWeather(WeatherPreset.SCATTERED, airport, lang);

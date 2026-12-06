@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   Camera,
+  Check,
   ChevronDown,
   ChevronUp,
   CloudSun,
@@ -12,36 +13,56 @@ import {
   Home,
   Maximize2,
   Minimize2,
+  Monitor,
   RotateCcw,
   Scaling,
   Settings,
+  SlidersHorizontal,
   Smartphone,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { FlightAudioEngine } from '../audio/FlightAudioEngine';
-import { AIRCRAFT_FLEET, AIRPORT_MAP, AIRPORTS } from '../data/aviationData';
+import {
+  AIRCRAFT_FLEET,
+  AIRPORT_MAP,
+  AIRPORTS,
+  resolveAirportWithRunway,
+} from '../data/aviationData';
 import { getTranslations } from '../i18n/translations';
-import { getPresetWeather } from '../services/weatherService';
+import {
+  buildCustomWeather,
+  CustomWeatherParams,
+  extractCustomParams,
+  getPresetWeather,
+} from '../services/weatherService';
 import { buildAircraftModel } from '../sim/AircraftModelBuilder';
 import {
   createAvionicsTextures,
   renderB787OutboardMfd,
   renderECAM,
+  renderEcamControlPanelTexture,
   renderEfbChart,
   renderFcuGlareshield,
+  renderLowerECAM,
   renderMcduMiniScreen,
   renderND,
   renderOverheadPanelMap,
   renderPFD,
   renderStandbyISFD,
   renderTcpPanel,
+  triggerEcamButton,
 } from '../sim/cockpit/AvionicsDisplayRenderer';
 import {
   buildInteractiveCockpit,
   getCockpitOrigin,
 } from '../sim/cockpit/InteractiveCockpitBuilder';
 import {
+  createFixedPhysicsAccumulator,
+  detectSimulationPerformanceProfile,
+} from '../sim/AerodynamicsSystem';
+import {
+  computePneumaticDuctPsi,
   createInitialFlightState,
   stepFlightPhysics,
 } from '../sim/FlightPhysicsEngine';
@@ -52,15 +73,19 @@ import {
   CameraMode,
   CockpitControlId,
   CockpitSubView,
+  FlightPhaseStart,
   FlightState,
   SimulatorSettings,
   WeatherData,
   WeatherPreset,
 } from '../types/aviation';
+import { CustomWeatherModal } from './CustomWeatherPanel';
+import { EcamPanelModal } from './EcamPanelModal';
 import { FlightLaunchConfig } from './FlightSetupScreen';
 import { FlightMinimap } from './FlightMinimap';
 import { FmsMcduModal } from './FmsMcduModal';
 import { RudderControlBar } from './RudderControlBar';
+import { ScreenshotEditorModal, ScreenshotSnapshot } from './ScreenshotEditorModal';
 import { TechnicalCockpitModal } from './TechnicalCockpitModal';
 import { TouchFlightControls } from './TouchFlightControls';
 
@@ -71,6 +96,8 @@ interface FlightSimulatorViewProps {
   onOpenSettings: () => void;
   onExitToMenu: () => void;
 }
+
+const STARTUP_DISMISSED_STORAGE_KEY = 'aerohorizon_startup_guide_dismissed_v1';
 
 const _camPosTarget = new THREE.Vector3();
 const _camLookTarget = new THREE.Vector3();
@@ -90,9 +117,17 @@ export function FlightSimulatorView({
   const mountRef = useRef<HTMLDivElement>(null);
 
   const aircraftSpec = AIRCRAFT_FLEET[config.aircraftId];
+  const isAirbusEcam = aircraftSpec.id === AircraftId.A320 || aircraftSpec.id === AircraftId.A321;
+  const defaultCockpitFov = 68;
   const livery = aircraftSpec.liveries[config.liveryIndex % aircraftSpec.liveries.length];
-  const depAirport = AIRPORT_MAP[config.departureIcao] ?? AIRPORTS[0];
-  const arrAirport = AIRPORT_MAP[config.arrivalIcao] ?? AIRPORTS[1];
+  const depAirport = resolveAirportWithRunway(
+    AIRPORT_MAP[config.departureIcao] ?? AIRPORTS[0],
+    config.departureRunway ?? config.schedule.departureRunway,
+  );
+  const arrAirport = resolveAirportWithRunway(
+    AIRPORT_MAP[config.arrivalIcao] ?? AIRPORTS[1],
+    config.arrivalRunway ?? config.schedule.arrivalRunway,
+  );
 
   const stateRef = useRef<FlightState>(
     createInitialFlightState(
@@ -112,8 +147,10 @@ export function FlightSimulatorView({
   const cameraModeRef = useRef<CameraMode>(CameraMode.COCKPIT);
   cameraModeRef.current = cameraMode;
 
-  const [cockpitSubView, setCockpitSubView] = useState<CockpitSubView>(CockpitSubView.MAIN);
-  const cockpitSubViewRef = useRef<CockpitSubView>(CockpitSubView.MAIN);
+  const [cockpitSubView, setCockpitSubView] = useState<CockpitSubView>(() =>
+    config.phase === FlightPhaseStart.COLD_DARK ? CockpitSubView.OVERHEAD : CockpitSubView.MAIN,
+  );
+  const cockpitSubViewRef = useRef<CockpitSubView>(cockpitSubView);
   cockpitSubViewRef.current = cockpitSubView;
 
   const [dockCollapsed, setDockCollapsed] = useState(false);
@@ -121,8 +158,22 @@ export function FlightSimulatorView({
   const [mcduModalOpen, setMcduModalOpen] = useState(false);
   const mcduModalOpenRef = useRef(false);
   mcduModalOpenRef.current = mcduModalOpen;
+  const [ecamModalOpen, setEcamModalOpen] = useState(false);
+  const ecamModalOpenRef = useRef(false);
+  ecamModalOpenRef.current = ecamModalOpen;
+  const [capturedSnapshot, setCapturedSnapshot] = useState<ScreenshotSnapshot | null>(null);
+  const screenshotOpenRef = useRef(false);
+  screenshotOpenRef.current = capturedSnapshot !== null;
+  const [shutterFlash, setShutterFlash] = useState(false);
+  const pendingScreenshotRef = useRef<(() => void) | null>(null);
   const [hoveredControlLabel, setHoveredControlLabel] = useState<string | null>(null);
   const [activeWeatherPreset, setActiveWeatherPreset] = useState<WeatherPreset>(config.weather.preset);
+  const [customWeatherModalOpen, setCustomWeatherModalOpen] = useState(false);
+  const customWeatherModalOpenRef = useRef(false);
+  customWeatherModalOpenRef.current = customWeatherModalOpen;
+  const [customWeatherParams, setCustomWeatherParams] = useState<CustomWeatherParams>(() =>
+    extractCustomParams(config.weather),
+  );
   const [contextLost, setContextLost] = useState(false);
   const [audioMuted, setAudioMuted] = useState(false);
   const [touchMode, setTouchMode] = useState(() =>
@@ -130,6 +181,22 @@ export function FlightSimulatorView({
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [uiScaleOpen, setUiScaleOpen] = useState(false);
+  const [startupGuideDismissed, setStartupGuideDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STARTUP_DISMISSED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [startedFromColdDark] = useState(() => config.phase === FlightPhaseStart.COLD_DARK);
+  const [startupGuideOpen, setStartupGuideOpen] = useState(
+    () => config.phase === FlightPhaseStart.COLD_DARK,
+  );
+  const [startupNotice, setStartupNotice] = useState<{
+    kind: 'warn' | 'info';
+    message: string;
+  } | null>(null);
+  const startupNoticeTimerRef = useRef<number | null>(null);
 
   // HUD snapshot state synced at 12Hz so React UI stays crisp without 60Hz re-render overhead
   const [hud, setHud] = useState(() => ({
@@ -165,6 +232,22 @@ export function FlightSimulatorView({
     distanceToDestNm: stateRef.current.distanceToDestNm,
     lastTouchdownFpm: stateRef.current.lastTouchdownFpm,
     batteryOn: stateRef.current.batteryOn,
+    avionicsOn: stateRef.current.avionicsOn,
+    apuMasterOn: stateRef.current.apuMasterOn,
+    apuStartSwitch: stateRef.current.apuStartSwitch,
+    apuAvail: stateRef.current.apuAvail,
+    apuN1: stateRef.current.apuN1,
+    apuBleedOn: stateRef.current.apuBleedOn,
+    crossBleedOpen: stateRef.current.crossBleedOpen,
+    packsOn: stateRef.current.packsOn,
+    fuelPumpsOn: stateRef.current.fuelPumpsOn,
+    eng1StarterOn: stateRef.current.eng1StarterOn,
+    eng2StarterOn: stateRef.current.eng2StarterOn,
+    eng1FuelOpen: stateRef.current.eng1FuelOpen,
+    eng2FuelOpen: stateRef.current.eng2FuelOpen,
+    eng1N2: stateRef.current.eng1N2,
+    eng2N2: stateRef.current.eng2N2,
+    ductPressurePsi: stateRef.current.ductPressurePsi,
     eng1Running: stateRef.current.eng1Running,
     eng2Running: stateRef.current.eng2Running,
     flightNumber: stateRef.current.fms.flightNumber,
@@ -178,6 +261,8 @@ export function FlightSimulatorView({
   const dockRudderRef = useRef(0);
   const gyroStickRef = useRef({ pitch: 0, roll: 0 });
   const lookOffsetsRef = useRef({ yaw: 0, pitch: 0 });
+  const cockpitZoomFovRef = useRef<number>(defaultCockpitFov);
+  cockpitZoomFovRef.current = cockpitZoomFovRef.current || defaultCockpitFov;
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -194,7 +279,23 @@ export function FlightSimulatorView({
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      if (startupNoticeTimerRef.current !== null) {
+        window.clearTimeout(startupNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showStartupNotice = useCallback((kind: 'warn' | 'info', message: string) => {
+    setStartupNotice({ kind, message });
+    if (startupNoticeTimerRef.current !== null) {
+      window.clearTimeout(startupNoticeTimerRef.current);
+    }
+    startupNoticeTimerRef.current = window.setTimeout(() => {
+      setStartupNotice(null);
+      startupNoticeTimerRef.current = null;
+    }, 4500);
   }, []);
 
   const ensureAudioStarted = useCallback(() => {
@@ -202,6 +303,16 @@ export function FlightSimulatorView({
       audioRef.current = new FlightAudioEngine();
     }
     audioRef.current.init();
+  }, []);
+
+  const handleDismissStartupPermanently = useCallback(() => {
+    try {
+      localStorage.setItem(STARTUP_DISMISSED_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage errors
+    }
+    setStartupGuideDismissed(true);
+    setStartupGuideOpen(false);
   }, []);
 
   const mutateFlightState = useCallback(
@@ -217,18 +328,172 @@ export function FlightSimulatorView({
     (id: CockpitControlId) => {
       ensureAudioStarted();
       const s = stateRef.current;
+      const st = getTranslations(settingsRef.current.language).sim.startup;
+
       switch (id) {
         case 'BAT_MASTER':
           s.batteryOn = !s.batteryOn;
+          if (!s.batteryOn) {
+            s.apuStartSwitch = false;
+            s.apuMasterOn = false;
+            if (!s.eng1Running && !s.eng2Running) s.avionicsOn = false;
+          }
           break;
         case 'AVIONICS_MASTER':
+          if (!s.batteryOn && !s.eng1Running && !s.eng2Running) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
           s.avionicsOn = !s.avionicsOn;
           break;
+        case 'FUEL_PUMPS':
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          s.fuelPumpsOn = !s.fuelPumpsOn;
+          break;
+        case 'APU_MASTER':
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBatteryForApu);
+            return;
+          }
+          s.apuMasterOn = !s.apuMasterOn;
+          if (!s.apuMasterOn) {
+            s.apuStartSwitch = false;
+          }
+          break;
+        case 'APU_START':
+          if (!s.batteryOn || !s.apuMasterOn) {
+            showStartupNotice('warn', st.needApuMasterForStart);
+            return;
+          }
+          s.apuStartSwitch = !s.apuStartSwitch;
+          if (s.apuStartSwitch && !s.apuAvail) {
+            showStartupNotice('info', st.apuStarting);
+          }
+          break;
+        case 'APU_BLEED':
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          s.apuBleedOn = !s.apuBleedOn;
+          if (s.apuBleedOn && !s.apuAvail) {
+            showStartupNotice('info', st.waitApuAvail);
+          }
+          break;
+        case 'CROSS_BLEED':
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          s.crossBleedOpen = !s.crossBleedOpen;
+          break;
+        case 'PACKS_MASTER':
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          s.packsOn = !s.packsOn;
+          break;
+        case 'ENG1_START': {
+          if (s.eng1StarterOn) {
+            s.eng1StarterOn = false;
+            break;
+          }
+          if (s.eng1Running) {
+            showStartupNotice('info', st.engAlreadyRunning(1));
+            return;
+          }
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          const duct = computePneumaticDuctPsi(s);
+          if (duct.leftPsi < 24) {
+            if (!s.apuAvail && !s.eng2Running) {
+              showStartupNotice('warn', st.needBleedSource);
+            } else if (s.apuAvail && !s.apuBleedOn && !s.eng2Running) {
+              showStartupNotice('warn', st.needApuBleed);
+            } else if (s.eng2Running && !s.apuBleedOn && !s.crossBleedOpen) {
+              showStartupNotice('warn', st.needCrossBleed);
+            } else if (s.packsOn) {
+              showStartupNotice('warn', st.needPacksOff);
+            } else {
+              showStartupNotice('warn', st.needBleedSource);
+            }
+            return;
+          }
+          s.eng1StarterOn = true;
+          showStartupNotice('info', st.crankingEng(1));
+          break;
+        }
+        case 'ENG2_START': {
+          if (s.eng2StarterOn) {
+            s.eng2StarterOn = false;
+            break;
+          }
+          if (s.eng2Running) {
+            showStartupNotice('info', st.engAlreadyRunning(2));
+            return;
+          }
+          if (!s.batteryOn) {
+            showStartupNotice('warn', st.needBattery);
+            return;
+          }
+          const duct = computePneumaticDuctPsi(s);
+          if (duct.rightPsi < 24) {
+            if (!s.apuAvail && !s.eng1Running) {
+              showStartupNotice('warn', st.needBleedSource);
+            } else if (s.apuAvail && !s.apuBleedOn) {
+              showStartupNotice('warn', st.needApuBleed);
+            } else if (!s.crossBleedOpen) {
+              showStartupNotice('warn', st.needCrossBleed);
+            } else if (s.packsOn) {
+              showStartupNotice('warn', st.needPacksOff);
+            } else {
+              showStartupNotice('warn', st.needBleedSource);
+            }
+            return;
+          }
+          s.eng2StarterOn = true;
+          showStartupNotice('info', st.crankingEng(2));
+          break;
+        }
         case 'ENG1_MASTER':
-          s.eng1Running = !s.eng1Running;
+          if (s.eng1FuelOpen) {
+            s.eng1FuelOpen = false;
+            s.eng1Running = false;
+          } else {
+            if (!s.fuelPumpsOn) {
+              showStartupNotice('warn', st.needFuelPumps);
+              return;
+            }
+            if (!s.eng1StarterOn || s.eng1N2 < 18) {
+              showStartupNotice('warn', st.needStarterAndN2(1, Math.round(s.eng1N2)));
+              return;
+            }
+            s.eng1FuelOpen = true;
+            showStartupNotice('info', st.ignitingEng(1));
+          }
           break;
         case 'ENG2_MASTER':
-          s.eng2Running = !s.eng2Running;
+          if (s.eng2FuelOpen) {
+            s.eng2FuelOpen = false;
+            s.eng2Running = false;
+          } else {
+            if (!s.fuelPumpsOn) {
+              showStartupNotice('warn', st.needFuelPumps);
+              return;
+            }
+            if (!s.eng2StarterOn || s.eng2N2 < 18) {
+              showStartupNotice('warn', st.needStarterAndN2(2, Math.round(s.eng2N2)));
+              return;
+            }
+            s.eng2FuelOpen = true;
+            showStartupNotice('info', st.ignitingEng(2));
+          }
           break;
         case 'GEAR_LEVER':
           if (!s.onGround || !s.gearDown) s.gearDown = !s.gearDown;
@@ -333,14 +598,85 @@ export function FlightSimulatorView({
         case 'OPEN_MCDU':
           setMcduModalOpen(true);
           break;
+        case 'OPEN_ECAM':
+          if (isAirbusEcam) setEcamModalOpen(true);
+          break;
+        case 'ECAM_TO_CONFIG':
+          triggerEcamButton(s, 'TO_CONFIG');
+          break;
+        case 'ECAM_EMER_CANC':
+          triggerEcamButton(s, 'EMER_CANC');
+          break;
+        case 'ECAM_ENG':
+          triggerEcamButton(s, 'ENG');
+          break;
+        case 'ECAM_BLEED':
+          triggerEcamButton(s, 'BLEED');
+          break;
+        case 'ECAM_PRESS':
+          triggerEcamButton(s, 'PRESS');
+          break;
+        case 'ECAM_ELEC':
+          triggerEcamButton(s, 'ELEC');
+          break;
+        case 'ECAM_HYD':
+          triggerEcamButton(s, 'HYD');
+          break;
+        case 'ECAM_FUEL':
+          triggerEcamButton(s, 'FUEL');
+          break;
+        case 'ECAM_APU':
+          triggerEcamButton(s, 'APU');
+          break;
+        case 'ECAM_COND':
+          triggerEcamButton(s, 'COND');
+          break;
+        case 'ECAM_DOOR':
+          triggerEcamButton(s, 'DOOR');
+          break;
+        case 'ECAM_WHEEL':
+          triggerEcamButton(s, 'WHEEL');
+          break;
+        case 'ECAM_F_CTL':
+          triggerEcamButton(s, 'F_CTL');
+          break;
+        case 'ECAM_ALL':
+          triggerEcamButton(s, 'ALL');
+          break;
+        case 'ECAM_STS':
+          triggerEcamButton(s, 'STS');
+          break;
+        case 'ECAM_RCL':
+          triggerEcamButton(s, 'RCL');
+          break;
+        case 'ECAM_CLR':
+          triggerEcamButton(s, 'CLR');
+          break;
+        case 'ECAM_UPPER_BRT':
+          triggerEcamButton(s, 'UPPER_BRT');
+          break;
+        case 'ECAM_LOWER_BRT':
+          triggerEcamButton(s, 'LOWER_BRT');
+          break;
       }
       audioRef.current?.playSwitchClick(settingsRef.current.alertsVolume);
     },
-    [ensureAudioStarted],
+    [ensureAudioStarted, isAirbusEcam, showStartupNotice],
   );
 
   // Switch live weather preset mid-flight
   const handleChangeWeatherPreset = (preset: WeatherPreset) => {
+    if (preset === WeatherPreset.CUSTOM) {
+      const nextParams =
+        activeWeatherPreset === WeatherPreset.CUSTOM
+          ? customWeatherParams
+          : extractCustomParams(weatherRef.current);
+      setCustomWeatherParams(nextParams);
+      setActiveWeatherPreset(WeatherPreset.CUSTOM);
+      weatherRef.current = buildCustomWeather(nextParams, depAirport, settings.language);
+      setCustomWeatherModalOpen(true);
+      return;
+    }
     setActiveWeatherPreset(preset);
     if (preset === WeatherPreset.LIVE) {
       weatherRef.current = config.weather;
@@ -348,6 +684,59 @@ export function FlightSimulatorView({
       weatherRef.current = getPresetWeather(preset, depAirport, settings.language);
     }
   };
+
+  const handleOpenCustomWeather = () => {
+    const nextParams =
+      activeWeatherPreset === WeatherPreset.CUSTOM
+        ? customWeatherParams
+        : extractCustomParams(weatherRef.current);
+    setCustomWeatherParams(nextParams);
+    setActiveWeatherPreset(WeatherPreset.CUSTOM);
+    weatherRef.current = buildCustomWeather(nextParams, depAirport, settings.language);
+    setCustomWeatherModalOpen(true);
+  };
+
+  const handleUpdateCustomWeather = (next: CustomWeatherParams) => {
+    setCustomWeatherParams(next);
+    setActiveWeatherPreset(WeatherPreset.CUSTOM);
+    weatherRef.current = buildCustomWeather(next, depAirport, settings.language);
+  };
+
+  const handleResetCustomWeather = () => {
+    const base = extractCustomParams(getPresetWeather(WeatherPreset.CUSTOM, depAirport, settings.language));
+    setCustomWeatherParams(base);
+    setActiveWeatherPreset(WeatherPreset.CUSTOM);
+    weatherRef.current = buildCustomWeather(base, depAirport, settings.language);
+  };
+
+  const handleCaptureScreenshot = useCallback(() => {
+    ensureAudioStarted();
+    audioRef.current?.playSwitchClick(settingsRef.current.alertsVolume);
+    setShutterFlash(true);
+    window.setTimeout(() => setShutterFlash(false), 160);
+    pendingScreenshotRef.current = () => {
+      const canvasEl = mountRef.current?.querySelector('canvas');
+      if (!canvasEl) return;
+      const s = stateRef.current;
+      const now = new Date();
+      const hh = String(now.getUTCHours()).padStart(2, '0');
+      const mm = String(now.getUTCMinutes()).padStart(2, '0');
+      setCapturedSnapshot({
+        dataUrl: canvasEl.toDataURL('image/png'),
+        width: canvasEl.width || window.innerWidth,
+        height: canvasEl.height || window.innerHeight,
+        flightNumber: s.fms.flightNumber || config.schedule.callsign,
+        aircraftLabel: aircraftSpec.name,
+        aircraftId: aircraftSpec.id,
+        depIcao: s.fms.departureIcao || depAirport.icao,
+        arrIcao: s.fms.arrivalIcao || arrAirport.icao,
+        altitudeFt: s.altitudeFt,
+        iasKts: s.iasKts,
+        headingDeg: (((s.heading * 180) / Math.PI) % 360 + 360) % 360,
+        capturedAt: `${hh}:${mm}Z`,
+      });
+    };
+  }, [aircraftSpec.id, aircraftSpec.name, arrAirport.icao, config.schedule.callsign, depAirport.icao, ensureAudioStarted]);
 
   // Optional DeviceOrientation Gyroscope for mobile
   useEffect(() => {
@@ -383,17 +772,21 @@ export function FlightSimulatorView({
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
+    const perfProfile = detectSimulationPerformanceProfile(
+      isSoftwareGl,
+      settingsRef.current.graphicsQuality,
+    );
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
+      antialias: perfProfile.tier === 'desktop_high',
       powerPreference: 'high-performance',
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, perfProfile.maxPixelRatio));
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.enabled = perfProfile.tier !== 'software_fallback';
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
 
@@ -434,7 +827,12 @@ export function FlightSimulatorView({
     scene.add(terrain.group);
 
     // 2. Dynamic Weather Sky, Lighting, Clouds & Rain
-    const weatherVisuals = createWeatherVisuals(scene, isSoftwareGl, settingsRef.current.cloudDensity);
+    const weatherVisuals = createWeatherVisuals(
+      scene,
+      isSoftwareGl,
+      settingsRef.current.cloudDensity,
+      perfProfile.shadowMapSize,
+    );
 
     // 3. Aircraft Exterior + High-Res Interactive 3D Cockpit
     const aircraftModel = buildAircraftModel(
@@ -451,7 +849,14 @@ export function FlightSimulatorView({
     // Keyboard Input State
     const keys: Record<string, boolean> = {};
     const onKeyDown = (e: KeyboardEvent) => {
-      if (mcduModalOpenRef.current) return;
+      if (
+        mcduModalOpenRef.current ||
+        ecamModalOpenRef.current ||
+        screenshotOpenRef.current ||
+        customWeatherModalOpenRef.current
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
         return;
@@ -493,6 +898,7 @@ export function FlightSimulatorView({
         setCameraMode(next);
       } else if (e.code === 'Digit1') {
         lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+        cockpitZoomFovRef.current = defaultCockpitFov;
         setCameraMode(CameraMode.COCKPIT);
         setCockpitSubView(CockpitSubView.MAIN);
       } else if (e.code === 'Digit2') setCameraMode(CameraMode.FIRST_PERSON);
@@ -500,9 +906,13 @@ export function FlightSimulatorView({
       else if (e.code === 'Digit4') setCameraMode(CameraMode.FREE_EXTERIOR);
       else if (e.code === 'Digit5') {
         lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+        cockpitZoomFovRef.current = defaultCockpitFov;
         setCameraMode(CameraMode.COCKPIT);
         setCockpitSubView(CockpitSubView.FIRST_OFFICER);
-      } else if (e.code === 'KeyR') lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+      } else if (e.code === 'KeyR') {
+        lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+        cockpitZoomFovRef.current = defaultCockpitFov;
+      }
       else if (e.code === 'KeyH') setDockCollapsed((prev) => !prev);
       else if (e.code === 'KeyP') setTechModalOpen((prev) => !prev);
       else if (e.code === 'KeyM') setMcduModalOpen((prev) => !prev);
@@ -522,6 +932,8 @@ export function FlightSimulatorView({
     let lastPointerPos = { x: 0, y: 0 };
     let isDraggingLook = false;
     let lastRaycastMs = 0;
+    const activePointerIds = new Set<number>();
+    let pinchLastDist: number | null = null;
 
     const updatePointerNdc = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -531,14 +943,23 @@ export function FlightSimulatorView({
 
     const onPointerDown = (e: PointerEvent) => {
       ensureAudioStarted();
+      activePointerIds.add(e.pointerId);
       pointerDownPos = { x: e.clientX, y: e.clientY };
       lastPointerPos = { x: e.clientX, y: e.clientY };
+      if (activePointerIds.size >= 2) {
+        isDraggingLook = false;
+        return;
+      }
       if (cameraModeRef.current !== CameraMode.FREE_EXTERIOR) {
         isDraggingLook = true;
       }
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (activePointerIds.size >= 2) {
+        isDraggingLook = false;
+        return;
+      }
       if (isDraggingLook && cameraModeRef.current !== CameraMode.FREE_EXTERIOR) {
         const dx = e.clientX - lastPointerPos.x;
         const dy = e.clientY - lastPointerPos.y;
@@ -580,7 +1001,10 @@ export function FlightSimulatorView({
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      const wasMultiTouch = activePointerIds.size >= 2;
+      activePointerIds.delete(e.pointerId);
       isDraggingLook = false;
+      if (wasMultiTouch) return;
       const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (dist < 7 && cameraModeRef.current === CameraMode.COCKPIT) {
         updatePointerNdc(e.clientX, e.clientY);
@@ -593,9 +1017,67 @@ export function FlightSimulatorView({
       }
     };
 
+    const onPointerCancel = (e: PointerEvent) => {
+      activePointerIds.delete(e.pointerId);
+      if (activePointerIds.size === 0) isDraggingLook = false;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (cameraModeRef.current !== CameraMode.COCKPIT) return;
+      e.preventDefault();
+      const clampedDelta = Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120);
+      cockpitZoomFovRef.current = THREE.MathUtils.clamp(
+        cockpitZoomFovRef.current + clampedDelta * 0.045,
+        18,
+        88,
+      );
+    };
+
+    const getTouchPinchDist = (touches: TouchList) =>
+      Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (cameraModeRef.current === CameraMode.COCKPIT && e.touches.length === 2) {
+        e.preventDefault();
+        pinchLastDist = getTouchPinchDist(e.touches);
+        isDraggingLook = false;
+      } else if (e.touches.length < 2) {
+        pinchLastDist = null;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (cameraModeRef.current === CameraMode.COCKPIT && e.touches.length === 2) {
+        e.preventDefault();
+        isDraggingLook = false;
+        const dist = getTouchPinchDist(e.touches);
+        if (pinchLastDist !== null) {
+          const delta = dist - pinchLastDist;
+          cockpitZoomFovRef.current = THREE.MathUtils.clamp(
+            cockpitZoomFovRef.current - delta * 0.16,
+            18,
+            88,
+          );
+        }
+        pinchLastDist = dist;
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        pinchLastDist = null;
+      }
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
+    renderer.domElement.addEventListener('touchstart', onTouchStart, { passive: false });
+    renderer.domElement.addEventListener('touchmove', onTouchMove, { passive: false });
+    renderer.domElement.addEventListener('touchend', onTouchEnd);
+    renderer.domElement.addEventListener('touchcancel', onTouchEnd);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -603,10 +1085,15 @@ export function FlightSimulatorView({
 
     let frameId = 0;
     let disposed = false;
+    let simElapsed = 0;
     let lastHudSync = 0;
     let lastAvionicsRedraw = 0;
     let prevAircraftPos = new THREE.Vector3(stateRef.current.x, stateRef.current.y, stateRef.current.z);
     const clock = new THREE.Clock();
+    const physicsAccumulator = createFixedPhysicsAccumulator(
+      perfProfile.fixedStepSec,
+      perfProfile.maxSubStepsPerFrame,
+    );
 
     // Place camera initially
     camera.position.set(stateRef.current.x, stateRef.current.y + 4, stateRef.current.z + 25);
@@ -630,278 +1117,338 @@ export function FlightSimulatorView({
 
     const tick = () => {
       if (disposed) return;
-      const dt = Math.min(0.05, Math.max(0.001, clock.getDelta()));
-      const elapsed = clock.elapsedTime;
+      const rawDt = clock.getDelta();
+      const dt = Math.min(0.05, Math.max(0.001, rawDt));
+      const isPaused = screenshotOpenRef.current || pendingScreenshotRef.current !== null;
       const s = stateRef.current;
-      const sens = settingsRef.current.controlSensitivity;
+      const mode = cameraModeRef.current;
 
-      // Combine Keyboard + Touch Stick + Gyro Inputs
-      const keyPitch =
-        (keys['ArrowDown'] || keys['KeyS'] ? 1 : 0) -
-        (keys['ArrowUp'] || keys['KeyW'] ? 1 : 0);
-      const keyRoll =
-        (keys['ArrowRight'] || keys['KeyD'] ? 1 : 0) -
-        (keys['ArrowLeft'] || keys['KeyA'] ? 1 : 0);
-      const keyYaw = (keys['KeyQ'] ? -1 : 0) + (keys['KeyE'] ? 1 : 0);
-
-      const rawPitch = THREE.MathUtils.clamp(
-        keyPitch + touchStickRef.current.pitch + gyroStickRef.current.pitch,
-        -1,
-        1,
-      );
-      const rawRoll = THREE.MathUtils.clamp(
-        keyRoll + touchStickRef.current.roll + gyroStickRef.current.roll,
-        -1,
-        1,
-      );
-      const rawYaw = THREE.MathUtils.clamp(
-        keyYaw + touchRudderRef.current + dockRudderRef.current,
-        -1,
-        1,
-      );
-
-      s.elevatorInput += (rawPitch * sens - s.elevatorInput) * Math.min(1, dt * 10);
-      s.aileronInput += (rawRoll * sens - s.aileronInput) * Math.min(1, dt * 10);
-      if (rawYaw === 0) {
-        s.rudderInput += (0 - s.rudderInput) * Math.min(1, dt * 24);
-        if (Math.abs(s.rudderInput) < 0.01) s.rudderInput = 0;
+      if (isPaused) {
+        physicsAccumulator.reset();
+        orbitControls.enabled = false;
+        for (const code in keys) {
+          keys[code] = false;
+        }
+        audioRef.current?.update(
+          s,
+          { ...settingsRef.current, masterVolume: 0, alertsVolume: 0 },
+          mode === CameraMode.COCKPIT,
+          simElapsed,
+        );
       } else {
-        s.rudderInput += (rawYaw * sens - s.rudderInput) * Math.min(1, dt * 14);
-      }
-      s.wheelBrake = keys['Space'] || keys['KeyB'] ? 1 : 0;
+        simElapsed += dt;
+        const elapsed = simElapsed;
+        const sens = settingsRef.current.controlSensitivity;
 
-      if (keys['ShiftLeft'] || keys['ShiftRight'] || keys['Equal']) {
-        s.throttle = Math.min(1, s.throttle + 0.45 * dt);
-      }
-      if (keys['ControlLeft'] || keys['ControlRight'] || keys['Minus']) {
-        s.throttle = Math.max(0, s.throttle - 0.45 * dt);
-      }
+        // Combine Keyboard + Touch Stick + Gyro Inputs
+        const keyPitch =
+          (keys['ArrowDown'] || keys['KeyS'] ? 1 : 0) -
+          (keys['ArrowUp'] || keys['KeyW'] ? 1 : 0);
+        const keyRoll =
+          (keys['ArrowRight'] || keys['KeyD'] ? 1 : 0) -
+          (keys['ArrowLeft'] || keys['KeyA'] ? 1 : 0);
+        const keyYaw = (keys['KeyQ'] ? -1 : 0) + (keys['KeyE'] ? 1 : 0);
 
-      // Step Aerodynamics & Autopilot
-      stepFlightPhysics(
-        s,
-        aircraftSpec,
-        weatherRef.current,
-        depAirport,
-        arrAirport,
-        config.schedule,
-        terrain.getGroundHeightM,
-        dt,
-      );
+        const rawPitch = THREE.MathUtils.clamp(
+          keyPitch + touchStickRef.current.pitch + gyroStickRef.current.pitch,
+          -1,
+          1,
+        );
+        const rawRoll = THREE.MathUtils.clamp(
+          keyRoll + touchStickRef.current.roll + gyroStickRef.current.roll,
+          -1,
+          1,
+        );
+        const rawYaw = THREE.MathUtils.clamp(
+          keyYaw + touchRudderRef.current + dockRudderRef.current,
+          -1,
+          1,
+        );
 
-      // Update Terrain Satellite Tiles around live lat/lon
-      terrain.updateTerrainAroundAircraft(s.lat, s.lon, settingsRef.current.terrainTilesEnabled);
+        s.elevatorInput += (rawPitch * sens - s.elevatorInput) * Math.min(1, dt * 10);
+        s.aileronInput += (rawRoll * sens - s.aileronInput) * Math.min(1, dt * 10);
+        if (rawYaw === 0) {
+          s.rudderInput += (0 - s.rudderInput) * Math.min(1, dt * 24);
+          if (Math.abs(s.rudderInput) < 0.01) s.rudderInput = 0;
+        } else {
+          s.rudderInput += (rawYaw * sens - s.rudderInput) * Math.min(1, dt * 14);
+        }
+        s.wheelBrake = keys['Space'] || keys['KeyB'] ? 1 : 0;
 
-      // Update Aircraft Transform & Animations
-      aircraftModel.root.position.set(s.x, s.y, s.z);
-      _acEuler.set(s.pitch, -s.heading, -s.roll, 'YXZ');
-      _acQuat.setFromEuler(_acEuler);
-      aircraftModel.root.quaternion.copy(_acQuat);
+        if (keys['ShiftLeft'] || keys['ShiftRight'] || keys['Equal']) {
+          s.throttle = Math.min(1, s.throttle + 0.45 * dt);
+        }
+        if (keys['ControlLeft'] || keys['ControlRight'] || keys['Minus']) {
+          s.throttle = Math.max(0, s.throttle - 0.45 * dt);
+        }
 
-      aircraftModel.updateAnimations(s, dt, elapsed);
-      cockpit.updateVisuals(s, dt);
-
-      // Redraw 3D Cockpit Avionics Canvases (~24fps is crisp & fast)
-      if (elapsed - lastAvionicsRedraw > 0.04) {
-        lastAvionicsRedraw = elapsed;
-        renderPFD(avionics.pfdCtx, s, aircraftSpec, weatherRef.current, arrAirport, depAirport, config.schedule);
-        avionics.pfdTexture.needsUpdate = true;
-        renderND(avionics.ndCtx, s, config.schedule, depAirport, arrAirport, weatherRef.current, aircraftSpec);
-        avionics.ndTexture.needsUpdate = true;
-        renderECAM(avionics.ecamCtx, s, aircraftSpec, config.schedule, depAirport, arrAirport);
-        avionics.ecamTexture.needsUpdate = true;
-        renderFcuGlareshield(avionics.fcuCtx, s, aircraftSpec);
-        avionics.fcuTexture.needsUpdate = true;
-        renderMcduMiniScreen(avionics.mcduCtx, s, aircraftSpec);
-        avionics.mcduTexture.needsUpdate = true;
-        renderStandbyISFD(avionics.standbyCtx, s);
-        avionics.standbyTexture.needsUpdate = true;
-        if (aircraftSpec.id === AircraftId.B787) {
-          renderB787OutboardMfd(
-            avionics.pfdFoCtx,
+        // Step Aerodynamics & Autopilot with deterministic fixed-timestep substeps
+        physicsAccumulator.step(rawDt, (fixedDt) => {
+          stepFlightPhysics(
             s,
             aircraftSpec,
             weatherRef.current,
-            'FO',
             depAirport,
             arrAirport,
             config.schedule,
+            terrain.getGroundHeightM,
+            fixedDt,
           );
-          avionics.pfdFoTexture.needsUpdate = true;
-          renderEfbChart(avionics.efbCtx, s, aircraftSpec, depAirport, arrAirport);
-          avionics.efbTexture.needsUpdate = true;
-          renderOverheadPanelMap(avionics.overheadCtx, s);
-          avionics.overheadTexture.needsUpdate = true;
-          renderTcpPanel(avionics.tcpCtx, s, arrAirport);
-          avionics.tcpTexture.needsUpdate = true;
-        }
-      }
-
-      // Update Weather Sky, Clouds, Rain & Lighting
-      weatherVisuals.update(weatherRef.current, s.x, s.y, s.z, dt, elapsed);
-
-      // Camera Choreography
-      const mode = cameraModeRef.current;
-      const origin = getCockpitOrigin(aircraftSpec);
-      const cockpitZ = origin.z;
-      const cockpitY = origin.y;
-      const sw = origin.scaleW;
-      const isB787 = aircraftSpec.id === AircraftId.B787;
-
-      // Toggle exterior shell visibility inside cockpit vs exterior
-      aircraftModel.exteriorGroup.visible = mode !== CameraMode.FIRST_PERSON;
-      cockpit.group.visible = mode === CameraMode.COCKPIT || mode === CameraMode.FREE_EXTERIOR || mode === CameraMode.THIRD_PERSON;
-
-      if (mode === CameraMode.FREE_EXTERIOR) {
-        orbitControls.enabled = true;
-        const deltaX = s.x - prevAircraftPos.x;
-        const deltaY = s.y - prevAircraftPos.y;
-        const deltaZ = s.z - prevAircraftPos.z;
-        camera.position.x += deltaX;
-        camera.position.y += deltaY;
-        camera.position.z += deltaZ;
-        orbitControls.target.set(s.x, s.y + cockpitY, s.z);
-        orbitControls.update();
-      } else {
-        orbitControls.enabled = false;
-        const look = lookOffsetsRef.current;
-
-        if (mode === CameraMode.COCKPIT) {
-          const sub = cockpitSubViewRef.current;
-          const seatX = isB787 ? 0.49 * sw : 0.465 * sw;
-          if (sub === CockpitSubView.PEDESTAL) {
-            _localOffset.set(0.0, cockpitY + (isB787 ? 0.34 : 0.32), cockpitZ + (isB787 ? 0.14 : 0.1));
-            _localLook.set(
-              Math.sin(look.yaw) * 0.4,
-              cockpitY - 0.18 + Math.sin(look.pitch) * 0.3,
-              cockpitZ - (isB787 ? 0.32 : 0.36),
-            );
-          } else if (sub === CockpitSubView.OVERHEAD) {
-            _localOffset.set(isB787 ? 0.0 : -0.18 * sw, cockpitY + 0.1, cockpitZ + (isB787 ? 0.18 : 0.14));
-            _localLook.set(
-              Math.sin(look.yaw) * 0.4,
-              cockpitY + 0.82 + Math.sin(look.pitch) * 0.3,
-              cockpitZ - 0.16,
-            );
-          } else if (sub === CockpitSubView.WING_LEFT) {
-            _localOffset.set(-aircraftSpec.fuselageRadiusM * 0.9 - 0.2, cockpitY + 0.15, 2.2);
-            _localLook.set(-aircraftSpec.wingspanM * 0.36, cockpitY - 0.5, 3.5);
-          } else if (sub === CockpitSubView.FIRST_OFFICER) {
-            // First Officer's Eye View looking over FO PFD/ND & FO HUD combiner through right windshield
-            _localOffset.set(seatX, cockpitY + (isB787 ? 0.27 : 0.24), cockpitZ + (isB787 ? 0.19 : 0.15));
-            _localLook.set(
-              seatX + Math.sin(look.yaw) * 6,
-              cockpitY + 0.03 + Math.sin(look.pitch) * 6,
-              cockpitZ - Math.cos(look.yaw) * 6,
-            );
-          } else {
-            // Captain's Eye View looking over PFD/ND & HUD combiner through panoramic windshield
-            _localOffset.set(-seatX, cockpitY + (isB787 ? 0.27 : 0.24), cockpitZ + (isB787 ? 0.19 : 0.15));
-            _localLook.set(
-              -seatX + Math.sin(look.yaw) * 6,
-              cockpitY + 0.03 + Math.sin(look.pitch) * 6,
-              cockpitZ - Math.cos(look.yaw) * 6,
-            );
-          }
-
-          _camPosTarget.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          camera.position.copy(_camPosTarget);
-          camera.up.set(0, 1, 0).applyQuaternion(_acQuat);
-          camera.lookAt(_camLookTarget);
-          camera.fov = THREE.MathUtils.damp(camera.fov, isB787 ? 68 : 64, 6, dt);
-          camera.updateProjectionMatrix();
-        } else if (mode === CameraMode.FIRST_PERSON) {
-          _localOffset.set(0, cockpitY + 0.28, -aircraftSpec.lengthM * 0.5 - 0.5);
-          _localLook.set(
-            Math.sin(look.yaw) * 18,
-            cockpitY + 0.28 + Math.sin(look.pitch) * 18,
-            -aircraftSpec.lengthM * 0.5 - 20 * Math.cos(look.yaw),
-          );
-          camera.position.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          camera.up.set(0, 1, 0).applyQuaternion(_acQuat);
-          camera.lookAt(_camLookTarget);
-          camera.fov = THREE.MathUtils.damp(camera.fov, 68, 6, dt);
-          camera.updateProjectionMatrix();
-        } else {
-          // THIRD_PERSON Chase Cam
-          _localOffset.set(0, 8.8 + Math.max(0, aircraftSpec.fuselageRadiusM - 2) * 2.5, aircraftSpec.lengthM * 0.85 + 20);
-          _camPosTarget.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          const minCamY = terrain.getGroundHeightM(_camPosTarget.x, _camPosTarget.z) + 2.2;
-          if (_camPosTarget.y < minCamY) _camPosTarget.y = minCamY;
-
-          camera.position.x = THREE.MathUtils.damp(camera.position.x, _camPosTarget.x, 7.5, dt);
-          camera.position.y = THREE.MathUtils.damp(camera.position.y, _camPosTarget.y, 7.5, dt);
-          camera.position.z = THREE.MathUtils.damp(camera.position.z, _camPosTarget.z, 7.5, dt);
-
-          _localLook.set(0, 2.8, -14);
-          _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
-          camera.up.set(0, 1, 0);
-          camera.lookAt(_camLookTarget);
-
-          const speedFov = 54 + THREE.MathUtils.clamp((s.iasKts - 100) / 240, 0, 1) * 12;
-          camera.fov = THREE.MathUtils.damp(camera.fov, speedFov, 4, dt);
-          camera.updateProjectionMatrix();
-        }
-      }
-
-      prevAircraftPos.set(s.x, s.y, s.z);
-
-      // Update Procedural Web Audio
-      const isInterior = mode === CameraMode.COCKPIT;
-      audioRef.current?.update(
-        s,
-        audioMuted ? { ...settingsRef.current, masterVolume: 0 } : settingsRef.current,
-        isInterior,
-        elapsed,
-      );
-
-      // Sync React HUD at ~12Hz
-      if (elapsed - lastHudSync > 0.08) {
-        lastHudSync = elapsed;
-        setHud({
-          iasKts: s.iasKts,
-          altitudeFt: s.altitudeFt,
-          headingDeg: ((s.heading * 180) / Math.PI + 360) % 360,
-          vsFpm: s.verticalSpeedFpm,
-          pitchDeg: (s.pitch * 180) / Math.PI,
-          rollDeg: (s.roll * 180) / Math.PI,
-          aoaDeg: s.aoaDeg,
-          throttle: s.throttle,
-          rudder: s.rudderInput,
-          flapsDetent: s.flapsDetent,
-          gearDown: s.gearDown,
-          parkingBrake: s.parkingBrake,
-          reverseThrust: s.reverseThrust,
-          spoilersDetent: s.spoilersDetent,
-          apMaster: s.apMaster,
-          apFlightDirector: s.apFlightDirector,
-          apLnav: s.apLnav,
-          apVnav: s.apVnav,
-          apFlc: s.apFlc,
-          apApproach: s.apApproach,
-          autolandPhase: s.autolandPhase,
-          fmaThrustMode: s.fmaThrustMode,
-          fmaVertMode: s.fmaVertMode,
-          fmaLatMode: s.fmaLatMode,
-          fdPitchCmdDeg: s.fdPitchCmdDeg,
-          fdRollCmdDeg: s.fdRollCmdDeg,
-          stallWarning: s.stallWarning,
-          overspeedWarning: s.overspeedWarning,
-          onGround: s.onGround,
-          distanceToDestNm: s.distanceToDestNm,
-          lastTouchdownFpm: s.lastTouchdownFpm,
-          batteryOn: s.batteryOn,
-          eng1Running: s.eng1Running,
-          eng2Running: s.eng2Running,
-          flightNumber: s.fms.flightNumber,
-          arrivalIcao: s.fms.arrivalIcao,
-          execPending: s.fms.execPending,
         });
+
+        // Update Terrain Satellite Tiles around live lat/lon
+        terrain.updateTerrainAroundAircraft(s.lat, s.lon, settingsRef.current.terrainTilesEnabled);
+
+        // Update Aircraft Transform & Animations
+        aircraftModel.root.position.set(s.x, s.y, s.z);
+        _acEuler.set(s.pitch, -s.heading, -s.roll, 'YXZ');
+        _acQuat.setFromEuler(_acEuler);
+        aircraftModel.root.quaternion.copy(_acQuat);
+
+        aircraftModel.updateAnimations(s, dt, elapsed);
+        cockpit.updateVisuals(s, dt);
+
+        // Redraw 3D Cockpit Avionics Canvases at device-optimal cadence (~15Hz mobile / ~25Hz desktop)
+        if (elapsed - lastAvionicsRedraw > perfProfile.avionicsIntervalSec) {
+          lastAvionicsRedraw = elapsed;
+          renderPFD(avionics.pfdCtx, s, aircraftSpec, weatherRef.current, arrAirport, depAirport, config.schedule);
+          avionics.pfdTexture.needsUpdate = true;
+          renderND(avionics.ndCtx, s, config.schedule, depAirport, arrAirport, weatherRef.current, aircraftSpec);
+          avionics.ndTexture.needsUpdate = true;
+          renderECAM(avionics.ecamCtx, s, aircraftSpec, config.schedule, depAirport, arrAirport, weatherRef.current);
+          avionics.ecamTexture.needsUpdate = true;
+          if (isAirbusEcam) {
+            renderLowerECAM(avionics.ecamLowerCtx, s, aircraftSpec, weatherRef.current);
+            avionics.ecamLowerTexture.needsUpdate = true;
+            renderEcamControlPanelTexture(avionics.ecpCtx, s);
+            avionics.ecpTexture.needsUpdate = true;
+          }
+          renderFcuGlareshield(avionics.fcuCtx, s, aircraftSpec);
+          avionics.fcuTexture.needsUpdate = true;
+          renderMcduMiniScreen(avionics.mcduCtx, s, aircraftSpec);
+          avionics.mcduTexture.needsUpdate = true;
+          renderStandbyISFD(avionics.standbyCtx, s);
+          avionics.standbyTexture.needsUpdate = true;
+          renderOverheadPanelMap(avionics.overheadCtx, s, aircraftSpec);
+          avionics.overheadTexture.needsUpdate = true;
+          if (aircraftSpec.id === AircraftId.B787) {
+            renderB787OutboardMfd(
+              avionics.pfdFoCtx,
+              s,
+              aircraftSpec,
+              weatherRef.current,
+              'FO',
+              depAirport,
+              arrAirport,
+              config.schedule,
+            );
+            avionics.pfdFoTexture.needsUpdate = true;
+            renderEfbChart(avionics.efbCtx, s, aircraftSpec, depAirport, arrAirport);
+            avionics.efbTexture.needsUpdate = true;
+            renderTcpPanel(avionics.tcpCtx, s, arrAirport);
+            avionics.tcpTexture.needsUpdate = true;
+          }
+        }
+
+        // Update Weather Sky, Clouds, Rain, Lighting & Night Darkness
+        weatherVisuals.update(weatherRef.current, s.x, s.y, s.z, dt, elapsed);
+        terrain.setNightFactor(weatherVisuals.getNightFactor());
+
+        // Camera Choreography
+        const origin = getCockpitOrigin(aircraftSpec);
+        const cockpitZ = origin.z;
+        const cockpitY = origin.y;
+        const sw = origin.scaleW;
+        const isB787 = aircraftSpec.id === AircraftId.B787;
+
+        // Toggle exterior shell visibility inside cockpit vs exterior
+        aircraftModel.exteriorGroup.visible = mode !== CameraMode.FIRST_PERSON;
+        cockpit.group.visible = mode === CameraMode.COCKPIT || mode === CameraMode.FREE_EXTERIOR || mode === CameraMode.THIRD_PERSON;
+
+        if (mode === CameraMode.FREE_EXTERIOR) {
+          orbitControls.enabled = true;
+          const deltaX = s.x - prevAircraftPos.x;
+          const deltaY = s.y - prevAircraftPos.y;
+          const deltaZ = s.z - prevAircraftPos.z;
+          camera.position.x += deltaX;
+          camera.position.y += deltaY;
+          camera.position.z += deltaZ;
+          orbitControls.target.set(s.x, s.y + cockpitY, s.z);
+          orbitControls.update();
+        } else {
+          orbitControls.enabled = false;
+          const look = lookOffsetsRef.current;
+
+          if (mode === CameraMode.COCKPIT) {
+            const sub = cockpitSubViewRef.current;
+            const seatX = isB787 ? 0.49 * sw : 0.485 * sw;
+            if (sub === CockpitSubView.PEDESTAL) {
+              _localOffset.set(0.0, cockpitY + (isB787 ? 0.34 : 0.30), cockpitZ + (isB787 ? 0.14 : 0.12));
+              _localLook.set(
+                Math.sin(look.yaw) * 0.4,
+                cockpitY - 0.22 + Math.sin(look.pitch) * 0.3,
+                cockpitZ - (isB787 ? 0.32 : 0.34),
+              );
+            } else if (sub === CockpitSubView.OVERHEAD) {
+              _localOffset.set(0.0, cockpitY + 0.08, cockpitZ + 0.24);
+              _localLook.set(
+                Math.sin(look.yaw) * 0.4,
+                cockpitY + 0.84 + Math.sin(look.pitch) * 0.3,
+                cockpitZ - 0.15,
+              );
+            } else if (sub === CockpitSubView.WING_LEFT) {
+              _localOffset.set(-aircraftSpec.fuselageRadiusM * 0.9 - 0.2, cockpitY + 0.15, 2.2);
+              _localLook.set(-aircraftSpec.wingspanM * 0.36, cockpitY - 0.5, 3.5);
+            } else if (sub === CockpitSubView.FIRST_OFFICER) {
+              // First Officer's Eye View seated above glareshield looking out over runway & FO displays
+              _localOffset.set(seatX, cockpitY + (isB787 ? 0.47 : 0.49), cockpitZ + (isB787 ? 0.15 : 0.12));
+              _localLook.set(
+                seatX + Math.sin(look.yaw) * 6,
+                cockpitY + (isB787 ? 0.24 : 0.22) + Math.sin(look.pitch) * 6,
+                cockpitZ - Math.cos(look.yaw) * 6,
+              );
+            } else {
+              // Captain's Eye View seated above glareshield looking out over runway & PFD/ND/ECAM displays
+              _localOffset.set(-seatX, cockpitY + (isB787 ? 0.47 : 0.49), cockpitZ + (isB787 ? 0.15 : 0.12));
+              _localLook.set(
+                -seatX + Math.sin(look.yaw) * 6,
+                cockpitY + (isB787 ? 0.24 : 0.22) + Math.sin(look.pitch) * 6,
+                cockpitZ - Math.cos(look.yaw) * 6,
+              );
+            }
+
+            _camPosTarget.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            camera.position.copy(_camPosTarget);
+            camera.up.set(0, 1, 0).applyQuaternion(_acQuat);
+            camera.lookAt(_camLookTarget);
+            camera.fov = THREE.MathUtils.damp(camera.fov, cockpitZoomFovRef.current, 12, dt);
+            camera.updateProjectionMatrix();
+          } else if (mode === CameraMode.FIRST_PERSON) {
+            _localOffset.set(0, cockpitY + 0.28, -aircraftSpec.lengthM * 0.5 - 0.5);
+            _localLook.set(
+              Math.sin(look.yaw) * 18,
+              cockpitY + 0.28 + Math.sin(look.pitch) * 18,
+              -aircraftSpec.lengthM * 0.5 - 20 * Math.cos(look.yaw),
+            );
+            camera.position.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            camera.up.set(0, 1, 0).applyQuaternion(_acQuat);
+            camera.lookAt(_camLookTarget);
+            camera.fov = THREE.MathUtils.damp(camera.fov, 68, 6, dt);
+            camera.updateProjectionMatrix();
+          } else {
+            // THIRD_PERSON Chase Cam
+            _localOffset.set(0, 8.8 + Math.max(0, aircraftSpec.fuselageRadiusM - 2) * 2.5, aircraftSpec.lengthM * 0.85 + 20);
+            _camPosTarget.copy(_localOffset).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            const minCamY = terrain.getGroundHeightM(_camPosTarget.x, _camPosTarget.z) + 2.2;
+            if (_camPosTarget.y < minCamY) _camPosTarget.y = minCamY;
+
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, _camPosTarget.x, 7.5, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, _camPosTarget.y, 7.5, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, _camPosTarget.z, 7.5, dt);
+
+            _localLook.set(0, 2.8, -14);
+            _camLookTarget.copy(_localLook).applyQuaternion(_acQuat).add(aircraftModel.root.position);
+            camera.up.set(0, 1, 0);
+            camera.lookAt(_camLookTarget);
+
+            const speedFov = 54 + THREE.MathUtils.clamp((s.iasKts - 100) / 240, 0, 1) * 12;
+            camera.fov = THREE.MathUtils.damp(camera.fov, speedFov, 4, dt);
+            camera.updateProjectionMatrix();
+          }
+        }
+
+        prevAircraftPos.set(s.x, s.y, s.z);
+
+        // Update Runway Edge, Centerline, TDZL, ALSF-2 Rabbit Strobes, Beacon & Live PAPI
+        const curW = weatherRef.current;
+        const visBoost = THREE.MathUtils.clamp((6 - curW.visibilityKm) / 4.5, 0, 1);
+        const cloudBoost = THREE.MathUtils.clamp((curW.cloudCoverPct - 55) / 45, 0, 0.55);
+        const rainBoost = curW.precipitationMm > 0.2 ? 0.35 : 0;
+        terrain.updateRunwayLighting(
+          weatherVisuals.getNightFactor(),
+          Math.max(visBoost, cloudBoost, rainBoost),
+          elapsed,
+          camera.position,
+        );
+
+        // Update Procedural Web Audio
+        const isInterior = mode === CameraMode.COCKPIT;
+        audioRef.current?.update(
+          s,
+          audioMuted ? { ...settingsRef.current, masterVolume: 0 } : settingsRef.current,
+          isInterior,
+          elapsed,
+        );
+
+        // Sync React HUD at adaptive ~11-12Hz
+        if (elapsed - lastHudSync > perfProfile.hudSyncIntervalSec) {
+          lastHudSync = elapsed;
+          setHud({
+            iasKts: s.iasKts,
+            altitudeFt: s.altitudeFt,
+            headingDeg: ((s.heading * 180) / Math.PI + 360) % 360,
+            vsFpm: s.verticalSpeedFpm,
+            pitchDeg: (s.pitch * 180) / Math.PI,
+            rollDeg: (s.roll * 180) / Math.PI,
+            aoaDeg: s.aoaDeg,
+            throttle: s.throttle,
+            rudder: s.rudderInput,
+            flapsDetent: s.flapsDetent,
+            gearDown: s.gearDown,
+            parkingBrake: s.parkingBrake,
+            reverseThrust: s.reverseThrust,
+            spoilersDetent: s.spoilersDetent,
+            apMaster: s.apMaster,
+            apFlightDirector: s.apFlightDirector,
+            apLnav: s.apLnav,
+            apVnav: s.apVnav,
+            apFlc: s.apFlc,
+            apApproach: s.apApproach,
+            autolandPhase: s.autolandPhase,
+            fmaThrustMode: s.fmaThrustMode,
+            fmaVertMode: s.fmaVertMode,
+            fmaLatMode: s.fmaLatMode,
+            fdPitchCmdDeg: s.fdPitchCmdDeg,
+            fdRollCmdDeg: s.fdRollCmdDeg,
+            stallWarning: s.stallWarning,
+            overspeedWarning: s.overspeedWarning,
+            onGround: s.onGround,
+            distanceToDestNm: s.distanceToDestNm,
+            lastTouchdownFpm: s.lastTouchdownFpm,
+            batteryOn: s.batteryOn,
+            avionicsOn: s.avionicsOn,
+            apuMasterOn: s.apuMasterOn,
+            apuStartSwitch: s.apuStartSwitch,
+            apuAvail: s.apuAvail,
+            apuN1: s.apuN1,
+            apuBleedOn: s.apuBleedOn,
+            crossBleedOpen: s.crossBleedOpen,
+            packsOn: s.packsOn,
+            fuelPumpsOn: s.fuelPumpsOn,
+            eng1StarterOn: s.eng1StarterOn,
+            eng2StarterOn: s.eng2StarterOn,
+            eng1FuelOpen: s.eng1FuelOpen,
+            eng2FuelOpen: s.eng2FuelOpen,
+            eng1N2: s.eng1N2,
+            eng2N2: s.eng2N2,
+            ductPressurePsi: s.ductPressurePsi,
+            eng1Running: s.eng1Running,
+            eng2Running: s.eng2Running,
+            flightNumber: s.fms.flightNumber,
+            arrivalIcao: s.fms.arrivalIcao,
+            execPending: s.fms.execPending,
+          });
+        }
       }
 
       renderer.render(scene, camera);
+      if (pendingScreenshotRef.current) {
+        const captureCb = pendingScreenshotRef.current;
+        pendingScreenshotRef.current = null;
+        captureCb();
+      }
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
     };
@@ -923,8 +1470,14 @@ export function FlightSimulatorView({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('wheel', onWheel);
+      renderer.domElement.removeEventListener('touchstart', onTouchStart);
+      renderer.domElement.removeEventListener('touchmove', onTouchMove);
+      renderer.domElement.removeEventListener('touchend', onTouchEnd);
+      renderer.domElement.removeEventListener('touchcancel', onTouchEnd);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       cancelAnimationFrame(frameId);
@@ -942,7 +1495,7 @@ export function FlightSimulatorView({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [aircraftSpec, livery, depAirport, arrAirport, config.schedule, ensureAudioStarted, handleCockpitControlAction, audioMuted]);
+  }, [aircraftSpec, isAirbusEcam, defaultCockpitFov, livery, depAirport, arrAirport, config.schedule, ensureAudioStarted, handleCockpitControlAction, audioMuted]);
 
   const isMetric = settings.units === 'metric';
   const speedDisp = isMetric ? `${Math.round(hud.iasKts * 1.852)} KM/H` : `${Math.round(hud.iasKts)} KTS`;
@@ -951,7 +1504,7 @@ export function FlightSimulatorView({
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#070b14] select-none">
       {/* Isolated WebGL Viewport Container */}
-      <div ref={mountRef} className="absolute inset-0 h-full w-full" />
+      <div ref={mountRef} className="absolute inset-0 h-full w-full touch-none" />
 
       {/* WebGL Context Lost Fallback */}
       {contextLost && (
@@ -1020,8 +1573,8 @@ export function FlightSimulatorView({
 
       {/* Minimal Top Bar: Flight Strip + Left-Top Minimap + Menu/Weather/Audio Actions */}
       <div className="pointer-events-none absolute top-3 left-3 right-3 z-20 flex flex-wrap items-start justify-between gap-2">
-        <div className="flex flex-col items-start gap-2 min-w-0 max-w-full">
-          {/* Telemetry Pill-Free Strip */}
+        {/* Telemetry Pill-Free Strip */}
+        <div className="order-1 basis-full xl:basis-auto flex items-start min-w-0 max-w-full">
           <div
             className="pointer-events-auto flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-white/12 px-3.5 py-2 text-xs font-mono-tabular max-w-full"
             style={{ backgroundColor: 'rgba(9, 13, 22, 0.86)' }}
@@ -1044,155 +1597,325 @@ export function FlightSimulatorView({
               {hud.fmaThrustMode} · {hud.fmaVertMode} · {hud.fmaLatMode}
             </span>
           </div>
-
-          {/* Top-Left 2D Minimap Overlay */}
-          <FlightMinimap
-            stateRef={stateRef}
-            depAirport={depAirport}
-            arrAirport={arrAirport}
-            schedule={config.schedule}
-            tilesEnabled={settings.terrainTilesEnabled}
-            uiScale={settings.uiScale}
-            language={settings.language}
-          />
         </div>
 
-        {/* Top-Right Compact Actions */}
-        <div
-          className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 rounded-lg border border-white/12 p-1 max-w-full"
-          style={{ backgroundColor: 'rgba(9, 13, 22, 0.86)' }}
-        >
-          {/* Quick Weather Cycle */}
-          <div className="flex items-center gap-1 px-1.5">
-            <CloudSun className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-            <select
-              value={activeWeatherPreset}
-              onChange={(e) => handleChangeWeatherPreset(e.target.value as WeatherPreset)}
-              aria-label={t.weatherSelectAria}
-              className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer"
-            >
-              <option value={WeatherPreset.LIVE} className="bg-slate-900">{t.weatherShort[WeatherPreset.LIVE]}</option>
-              <option value={WeatherPreset.CLEAR} className="bg-slate-900">{t.weatherShort[WeatherPreset.CLEAR]}</option>
-              <option value={WeatherPreset.SCATTERED} className="bg-slate-900">{t.weatherShort[WeatherPreset.SCATTERED]}</option>
-              <option value={WeatherPreset.RAIN} className="bg-slate-900">{t.weatherShort[WeatherPreset.RAIN]}</option>
-              <option value={WeatherPreset.STORM} className="bg-slate-900">{t.weatherShort[WeatherPreset.STORM]}</option>
-              <option value={WeatherPreset.FOG} className="bg-slate-900">{t.weatherShort[WeatherPreset.FOG]}</option>
-              <option value={WeatherPreset.SUNSET} className="bg-slate-900">{t.weatherShort[WeatherPreset.SUNSET]}</option>
-              <option value={WeatherPreset.NIGHT} className="bg-slate-900">{t.weatherShort[WeatherPreset.NIGHT]}</option>
-            </select>
+        {/* Row 2 on <xl: 2D Minimap + Actions Bar side-by-side (dissolved on xl+) */}
+        <div className="order-2 xl:contents w-full flex flex-wrap items-start justify-between gap-2">
+          {/* Top-Left 2D Minimap Overlay */}
+          <div className="order-2 xl:order-3 xl:basis-full shrink-0 flex items-start max-w-full">
+            <FlightMinimap
+              stateRef={stateRef}
+              depAirport={depAirport}
+              arrAirport={arrAirport}
+              schedule={config.schedule}
+              tilesEnabled={settings.terrainTilesEnabled}
+              uiScale={settings.uiScale}
+              language={settings.language}
+            />
           </div>
 
-          <button
-            onClick={() => {
-              ensureAudioStarted();
-              setAudioMuted((m) => !m);
-            }}
-            title={t.toggleAudio}
-            className="flex h-8 w-8 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-          >
-            {audioMuted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
-          </button>
+          {/* Compact Actions Bar (Beside 2D Map on <xl, Top-Right on xl+) */}
+          <div className="order-3 xl:order-2 flex-1 xl:flex-none min-w-[136px] xl:ml-auto flex justify-end">
+            <div
+              className="pointer-events-auto inline-flex flex-wrap items-center justify-end gap-0.5 sm:gap-1 rounded-lg border border-white/12 p-1 max-w-full"
+              style={{ backgroundColor: 'rgba(9, 13, 22, 0.86)' }}
+            >
+              {/* Quick Weather Cycle */}
+              <div className="flex items-center gap-1 px-1 sm:px-1.5 min-w-0 max-w-full">
+                <CloudSun className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <select
+                  value={activeWeatherPreset}
+                  onChange={(e) => handleChangeWeatherPreset(e.target.value as WeatherPreset)}
+                  aria-label={t.weatherSelectAria}
+                  className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer max-w-[125px] sm:max-w-none truncate"
+                >
+                  <option value={WeatherPreset.LIVE} className="bg-slate-900">{t.weatherShort[WeatherPreset.LIVE]}</option>
+                  <option value={WeatherPreset.CLEAR} className="bg-slate-900">{t.weatherShort[WeatherPreset.CLEAR]}</option>
+                  <option value={WeatherPreset.SCATTERED} className="bg-slate-900">{t.weatherShort[WeatherPreset.SCATTERED]}</option>
+                  <option value={WeatherPreset.RAIN} className="bg-slate-900">{t.weatherShort[WeatherPreset.RAIN]}</option>
+                  <option value={WeatherPreset.STORM} className="bg-slate-900">{t.weatherShort[WeatherPreset.STORM]}</option>
+                  <option value={WeatherPreset.FOG} className="bg-slate-900">{t.weatherShort[WeatherPreset.FOG]}</option>
+                  <option value={WeatherPreset.SUNSET} className="bg-slate-900">{t.weatherShort[WeatherPreset.SUNSET]}</option>
+                  <option value={WeatherPreset.NIGHT} className="bg-slate-900">{t.weatherShort[WeatherPreset.NIGHT]}</option>
+                  <option value={WeatherPreset.CUSTOM} className="bg-slate-900">{t.weatherShort[WeatherPreset.CUSTOM]}</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleOpenCustomWeather}
+                  title={t.customWeatherTitle}
+                  className={`flex h-6 w-6 items-center justify-center rounded transition-colors cursor-pointer shrink-0 ${
+                    activeWeatherPreset === WeatherPreset.CUSTOM || customWeatherModalOpen
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
-          <button
-            onClick={() => setTouchMode((tm) => !tm)}
-            title={t.toggleTouch}
-            className={`flex h-8 w-8 items-center justify-center rounded cursor-pointer ${
-              touchMode ? 'bg-sky-500/20 text-sky-400' : 'text-slate-300 hover:bg-slate-800'
-            }`}
-          >
-            <Smartphone className="h-4 w-4" />
-          </button>
-
-          <button
-            onClick={() => void toggleFullscreen()}
-            title={isFullscreen ? t.exitFullscreenHint : t.fullscreenHint}
-            className={`flex h-8 w-8 items-center justify-center rounded cursor-pointer ${
-              isFullscreen ? 'bg-sky-500/20 text-sky-400' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-          >
-            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-          </button>
-
-          {onChangeSettings && (
-            <div className="relative">
               <button
-                onClick={() => setUiScaleOpen((o) => !o)}
-                title={t.uiScaleTitle}
-                className={`flex h-8 items-center gap-1 rounded px-1.5 text-[11px] font-mono-tabular cursor-pointer ${
-                  uiScaleOpen
-                    ? 'bg-sky-500/20 text-sky-400'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
+                onClick={handleCaptureScreenshot}
+                title={t.captureTitle}
+                className="flex h-7 sm:h-8 items-center gap-1 rounded px-1.5 sm:px-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 hover:text-white cursor-pointer whitespace-nowrap"
               >
-                <Scaling className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{Math.round(settings.uiScale * 100)}%</span>
+                <Camera className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                <span className="hidden md:inline">{t.captureBtn}</span>
               </button>
 
-              {uiScaleOpen && (
+              <button
+                onClick={() => {
+                  ensureAudioStarted();
+                  setAudioMuted((m) => !m);
+                }}
+                title={t.toggleAudio}
+                className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                {audioMuted ? <VolumeX className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-rose-400" /> : <Volume2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
+              </button>
+
+              <button
+                onClick={() => setTouchMode((tm) => !tm)}
+                title={t.toggleTouch}
+                className={`flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded cursor-pointer ${
+                  touchMode ? 'bg-sky-500/20 text-sky-400' : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </button>
+
+              <button
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? t.exitFullscreenHint : t.fullscreenHint}
+                className={`flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded cursor-pointer ${
+                  isFullscreen ? 'bg-sky-500/20 text-sky-400' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                }`}
+              >
+                {isFullscreen ? <Minimize2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" /> : <Maximize2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
+              </button>
+
+              {onChangeSettings && (
+                <div className="relative">
+                  <button
+                    onClick={() => setUiScaleOpen((o) => !o)}
+                    title={t.uiScaleTitle}
+                    className={`flex h-7 sm:h-8 items-center gap-1 rounded px-1.5 text-[11px] font-mono-tabular cursor-pointer ${
+                      uiScaleOpen
+                        ? 'bg-sky-500/20 text-sky-400'
+                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    <Scaling className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{Math.round(settings.uiScale * 100)}%</span>
+                  </button>
+
+                  {uiScaleOpen && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="absolute right-0 top-10 z-30 w-56 rounded-xl border border-white/15 p-3 shadow-2xl space-y-2.5"
+                      style={{ backgroundColor: 'rgba(9, 13, 22, 0.96)' }}
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-200">{t.uiScaleLabel}</span>
+                        <span className="font-mono-tabular text-sky-400 font-semibold">
+                          {Math.round(settings.uiScale * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.75}
+                        max={1.3}
+                        step={0.05}
+                        value={Math.min(1.3, settings.uiScale)}
+                        onChange={(e) =>
+                          onChangeSettings({ ...settings, uiScale: Number(e.target.value) })
+                        }
+                        aria-label={t.uiScaleLabel}
+                        className="w-full accent-sky-500 cursor-pointer"
+                      />
+                      <div className="grid grid-cols-4 gap-1">
+                        {[0.8, 1.0, 1.15, 1.3].map((val) => (
+                          <button
+                            key={val}
+                            onClick={() => onChangeSettings({ ...settings, uiScale: val })}
+                            className={`rounded py-1 text-[10px] font-mono-tabular font-semibold cursor-pointer ${
+                              Math.abs(settings.uiScale - val) < 0.025
+                                ? 'bg-sky-500 text-slate-950'
+                                : 'bg-slate-800 text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {Math.round(val * 100)}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                onClick={onOpenSettings}
+                title={t.settingsTitle}
+                className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              </button>
+
+              <button
+                onClick={onExitToMenu}
+                title={t.menuTitle}
+                className="flex h-7 sm:h-8 items-center gap-1.5 rounded px-1.5 sm:px-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
+              >
+                <Home className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t.menuBtn}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Compact Interactive Engine Startup Sequence Strip (Cold & Dark / Engines Stopped) */}
+        {!startupGuideDismissed &&
+          hud.onGround &&
+          (!hud.eng1Running || !hud.eng2Running || hud.apuN1 > 1 || startedFromColdDark) && (
+          <div className="order-4 basis-full flex items-start">
+            <div className="pointer-events-auto">
+              {startupGuideOpen ? (
                 <div
-                  onPointerDown={(e) => e.stopPropagation()}
-                  className="absolute right-0 top-10 z-30 w-56 rounded-xl border border-white/15 p-3 shadow-2xl space-y-2.5"
-                  style={{ backgroundColor: 'rgba(9, 13, 22, 0.96)' }}
+                  className="w-64 rounded-lg border border-white/15 p-2.5 text-[11px] font-mono-tabular shadow-xl space-y-2"
+                  style={{ backgroundColor: 'rgba(9, 13, 22, 0.9)' }}
                 >
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-slate-200">{t.uiScaleLabel}</span>
-                    <span className="font-mono-tabular text-sky-400 font-semibold">
-                      {Math.round(settings.uiScale * 100)}%
+                  <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                    <span className="font-display font-bold text-amber-300 text-xs">
+                      {t.startup.guideTitle}
                     </span>
+                    <button
+                      onClick={() => setStartupGuideOpen(false)}
+                      className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      {t.startup.hideGuide}
+                    </button>
                   </div>
-                  <input
-                    type="range"
-                    min={0.75}
-                    max={1.3}
-                    step={0.05}
-                    value={Math.min(1.3, settings.uiScale)}
-                    onChange={(e) =>
-                      onChangeSettings({ ...settings, uiScale: Number(e.target.value) })
-                    }
-                    aria-label={t.uiScaleLabel}
-                    className="w-full accent-sky-500 cursor-pointer"
-                  />
-                  <div className="grid grid-cols-4 gap-1">
-                    {[0.8, 1.0, 1.15, 1.3].map((val) => (
-                      <button
-                        key={val}
-                        onClick={() => onChangeSettings({ ...settings, uiScale: val })}
-                        className={`rounded py-1 text-[10px] font-mono-tabular font-semibold cursor-pointer ${
-                          Math.abs(settings.uiScale - val) < 0.025
-                            ? 'bg-sky-500 text-slate-950'
-                            : 'bg-slate-800 text-slate-300 hover:text-white'
+
+                  <div className="space-y-1">
+                    {[
+                      {
+                        done: hud.batteryOn && hud.avionicsOn,
+                        label: t.startup.stepElec,
+                      },
+                      {
+                        done: hud.fuelPumpsOn,
+                        label: t.startup.stepFuel,
+                      },
+                      {
+                        done: hud.apuAvail || (hud.eng1Running && hud.eng2Running),
+                        label: `${t.startup.stepApu} (${Math.round(hud.apuN1)}%)`,
+                      },
+                      {
+                        done:
+                          (hud.apuBleedOn && hud.crossBleedOpen && !hud.packsOn) ||
+                          (hud.eng1Running && hud.eng2Running),
+                        label: `${t.startup.stepBleed} (${Math.round(hud.ductPressurePsi)} PSI)`,
+                      },
+                      {
+                        done:
+                          hud.eng1Running ||
+                          hud.eng2Running ||
+                          (hud.eng1StarterOn && hud.eng1N2 >= 18) ||
+                          (hud.eng2StarterOn && hud.eng2N2 >= 18),
+                        label: `${t.startup.stepStarter} (${Math.round(hud.eng1N2)}%/${Math.round(hud.eng2N2)}%)`,
+                      },
+                      {
+                        done: hud.eng1Running && hud.eng2Running,
+                        label: t.startup.stepFuelValve,
+                      },
+                    ].map((step, i) => (
+                      <div
+                        key={i}
+                        className={`flex items-center gap-1.5 ${
+                          step.done ? 'text-emerald-400' : 'text-slate-300'
                         }`}
                       >
-                        {Math.round(val * 100)}%
-                      </button>
+                        <span
+                          className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                            step.done
+                              ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                              : 'border-slate-600 text-transparent'
+                          }`}
+                        >
+                          <Check className="h-2.5 w-2.5" />
+                        </span>
+                        <span className="truncate">{step.label}</span>
+                      </div>
                     ))}
                   </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <button
+                      onClick={() => {
+                        lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+                        setCameraMode(CameraMode.COCKPIT);
+                        setCockpitSubView(CockpitSubView.OVERHEAD);
+                      }}
+                      className={`rounded px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                        cameraMode === CameraMode.COCKPIT && cockpitSubView === CockpitSubView.OVERHEAD
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      {t.startup.goOverhead}
+                    </button>
+                    <button
+                      onClick={() => {
+                        lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+                        setCameraMode(CameraMode.COCKPIT);
+                        setCockpitSubView(CockpitSubView.PEDESTAL);
+                      }}
+                      className={`rounded px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                        cameraMode === CameraMode.COCKPIT && cockpitSubView === CockpitSubView.PEDESTAL
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      {t.startup.goPedestal}
+                    </button>
+                  </div>
+
+                  {hud.eng1Running && hud.eng2Running && (
+                    <button
+                      onClick={handleDismissStartupPermanently}
+                      className="w-full flex items-center justify-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-md hover:bg-emerald-400 cursor-pointer"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>{t.startup.doneBtn}</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => setStartupGuideOpen(true)}
+                    className="rounded-lg border border-amber-400/40 px-2.5 py-1 text-[11px] font-mono-tabular font-semibold text-amber-300 hover:bg-slate-800 cursor-pointer"
+                    style={{ backgroundColor: 'rgba(9, 13, 22, 0.86)' }}
+                  >
+                    {t.startup.showGuide}
+                  </button>
+                  {hud.eng1Running && hud.eng2Running && (
+                    <button
+                      onClick={handleDismissStartupPermanently}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 cursor-pointer shadow"
+                    >
+                      <Check className="h-3 w-3" />
+                      <span>{t.startup.doneBtn}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
-          )}
-
-          <button
-            onClick={onOpenSettings}
-            title={t.settingsTitle}
-            className="flex h-8 w-8 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-          >
-            <Settings className="h-4 w-4" />
-          </button>
-
-          <button
-            onClick={onExitToMenu}
-            title={t.menuTitle}
-            className="flex h-8 items-center gap-1.5 rounded px-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
-          >
-            <Home className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">{t.menuBtn}</span>
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Warning Alerts & Cockpit Hover Tooltip */}
-      <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1.5">
+      <div className="pointer-events-none absolute top-36 sm:top-28 xl:top-16 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1.5">
         {hud.stallWarning && (
           <div className="rounded bg-rose-600/95 px-3 py-1 text-xs font-mono-tabular font-bold text-white">
             {t.stallAlert}
@@ -1201,6 +1924,23 @@ export function FlightSimulatorView({
         {hud.overspeedWarning && (
           <div className="rounded bg-amber-600/95 px-3 py-1 text-xs font-mono-tabular font-bold text-white">
             {t.overspeedAlert}
+          </div>
+        )}
+        {startupNotice && (
+          <div
+            className={`rounded border px-3.5 py-1.5 text-xs font-semibold shadow-lg text-center max-w-md ${
+              startupNotice.kind === 'warn'
+                ? 'border-amber-400/70 text-amber-200'
+                : 'border-emerald-400/60 text-emerald-200'
+            }`}
+            style={{
+              backgroundColor:
+                startupNotice.kind === 'warn'
+                  ? 'rgba(120, 53, 15, 0.92)'
+                  : 'rgba(6, 78, 59, 0.92)',
+            }}
+          >
+            {startupNotice.message}
           </div>
         )}
         {hud.autolandPhase !== 'NONE' && (
@@ -1314,6 +2054,7 @@ export function FlightSimulatorView({
                   key={sv}
                   onClick={() => {
                     lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+                    cockpitZoomFovRef.current = defaultCockpitFov;
                     setCockpitSubView(sv);
                   }}
                   className={`rounded px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
@@ -1326,7 +2067,10 @@ export function FlightSimulatorView({
                 </button>
               ))}
               <button
-                onClick={() => (lookOffsetsRef.current = { yaw: 0, pitch: 0 })}
+                onClick={() => {
+                  lookOffsetsRef.current = { yaw: 0, pitch: 0 };
+                  cockpitZoomFovRef.current = defaultCockpitFov;
+                }}
                 title={t.resetView}
                 className="p-1 text-slate-400 hover:text-white cursor-pointer"
               >
@@ -1452,6 +2196,17 @@ export function FlightSimulatorView({
               <span>{aircraftSpec.manufacturer === 'Boeing' ? 'FMC CDU' : 'MCDU'}</span>
             </button>
 
+            {isAirbusEcam && (
+              <button
+                onClick={() => setEcamModalOpen(true)}
+                title={t.ecamTitle}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-emerald-500/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-slate-700 cursor-pointer min-h-[34px] whitespace-nowrap"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                <span>{t.ecamBtn}</span>
+              </button>
+            )}
+
             <button
               onClick={() => setTechModalOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer min-h-[34px] whitespace-nowrap"
@@ -1491,6 +2246,52 @@ export function FlightSimulatorView({
           language={settings.language}
           onUpdateState={mutateFlightState}
           onClose={() => setMcduModalOpen(false)}
+        />
+      )}
+
+      {/* ECAM Dual Displays & ECAM Control Panel Modal (Airbus A320 / A321) */}
+      {isAirbusEcam && ecamModalOpen && (
+        <EcamPanelModal
+          stateRef={stateRef}
+          aircraft={aircraftSpec}
+          depAirport={depAirport}
+          arrAirport={arrAirport}
+          schedule={config.schedule}
+          weather={weatherRef.current}
+          language={settings.language}
+          onUpdateState={mutateFlightState}
+          onClose={() => setEcamModalOpen(false)}
+        />
+      )}
+
+      {/* Brief Camera Shutter Flash */}
+      {shutterFlash && (
+        <div className="pointer-events-none fixed inset-0 z-50 bg-white/65" />
+      )}
+
+      {/* Screenshot Photo Studio & Watermark Editor Modal */}
+      {capturedSnapshot && (
+        <ScreenshotEditorModal
+          snapshot={capturedSnapshot}
+          language={settings.language}
+          onRetake={() => {
+            setCapturedSnapshot(null);
+            handleCaptureScreenshot();
+          }}
+          onClose={() => setCapturedSnapshot(null)}
+        />
+      )}
+      {/* Live Custom Weather Editor Modal */}
+      {customWeatherModalOpen && (
+        <CustomWeatherModal
+          params={customWeatherParams}
+          metarRaw={weatherRef.current.metarRaw}
+          conditionText={weatherRef.current.conditionText}
+          runwayHeadingDeg={depAirport.runwayHeadingDeg}
+          language={settings.language}
+          onChange={handleUpdateCustomWeather}
+          onReset={handleResetCustomWeather}
+          onClose={() => setCustomWeatherModalOpen(false)}
         />
       )}
     </div>

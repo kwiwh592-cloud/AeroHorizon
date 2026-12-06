@@ -4,6 +4,7 @@ import {
   buildCustomRouteWaypoints,
   haversineDistanceNm,
   initialBearingDeg,
+  resolveAirportWithRunway,
 } from '../data/aviationData';
 import {
   AircraftSpec,
@@ -245,6 +246,8 @@ export function createInitialFmsState(
     landingDistM: 1420,
     departureIcao: depAirport.icao,
     arrivalIcao: arrAirport.icao,
+    departureRunway: depAirport.runwayName,
+    arrivalRunway: arrAirport.runwayName,
     waypoints,
     pendingWaypoints: null,
     pendingDepartureIcao: null,
@@ -304,8 +307,8 @@ export function recomputeFmsCalculations(
   weather: WeatherData,
 ): void {
   const fms = state.fms;
-  const dep = AIRPORT_MAP[fms.departureIcao] ?? AIRPORTS[0];
-  const arr = AIRPORT_MAP[fms.arrivalIcao] ?? AIRPORTS[1];
+  const dep = resolveAirportWithRunway(AIRPORT_MAP[fms.departureIcao] ?? AIRPORTS[0], fms.departureRunway);
+  const arr = resolveAirportWithRunway(AIRPORT_MAP[fms.arrivalIcao] ?? AIRPORTS[1], fms.arrivalRunway);
   const altn = AIRPORT_MAP[fms.alternateIcao] ?? arr;
 
   const { cruiseTasKts } = computeEconSpeedTargets(aircraft, fms.costIndex, fms.cruiseAltFt);
@@ -414,11 +417,20 @@ export function commitPendingFmsEdits(
   const fms = state.fms;
   if (fms.pendingDepartureIcao) {
     fms.departureIcao = fms.pendingDepartureIcao;
+    const dep = AIRPORT_MAP[fms.departureIcao];
+    if (dep && !dep.runways.some((r) => r.id === fms.departureRunway)) {
+      fms.departureRunway = dep.runwayName;
+    }
   }
   if (fms.pendingArrivalIcao) {
     fms.arrivalIcao = fms.pendingArrivalIcao;
-    const arr = AIRPORT_MAP[fms.arrivalIcao];
-    if (arr) {
+    const arrBase = AIRPORT_MAP[fms.arrivalIcao];
+    if (arrBase) {
+      const arr = resolveAirportWithRunway(
+        arrBase,
+        arrBase.runways.some((r) => r.id === fms.arrivalRunway) ? fms.arrivalRunway : arrBase.runwayName,
+      );
+      fms.arrivalRunway = arr.runwayName;
       fms.ilsFreq = arr.ilsFreq;
       fms.ilsCourseDeg = arr.runwayHeadingDeg;
       fms.alternateIcao = pickAlternateAirport(fms.departureIcao, fms.arrivalIcao);

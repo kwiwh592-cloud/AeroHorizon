@@ -18,6 +18,7 @@ import {
   AIRPORTS,
   ALL_KNOWN_WAYPOINTS,
   haversineDistanceNm,
+  resolveAirportWithRunway,
   resolveNavWaypoint,
 } from '../data/aviationData';
 import { getTranslations } from '../i18n/translations';
@@ -140,8 +141,14 @@ export function FmsMcduModal({
   const displayDepIcao = fms.pendingDepartureIcao ?? fms.departureIcao;
   const displayArrIcao = fms.pendingArrivalIcao ?? fms.arrivalIcao;
   const displayCruiseFt = fms.pendingCruiseAltFt ?? fms.cruiseAltFt;
-  const depAp = AIRPORT_MAP[displayDepIcao] ?? AIRPORTS[0];
-  const arrAp = AIRPORT_MAP[displayArrIcao] ?? AIRPORTS[1];
+  const depAp = resolveAirportWithRunway(
+    AIRPORT_MAP[displayDepIcao] ?? AIRPORTS[0],
+    fms.departureRunway,
+  );
+  const arrAp = resolveAirportWithRunway(
+    AIRPORT_MAP[displayArrIcao] ?? AIRPORTS[1],
+    fms.arrivalRunway,
+  );
   const altnAp = AIRPORT_MAP[fms.alternateIcao] ?? arrAp;
 
   const updateAndRecompute = useCallback(
@@ -708,10 +715,22 @@ export function FmsMcduModal({
                 st.fms.vSpeedsConfirmed = true;
               });
             },
-            onRight: () =>
+            onRight: () => {
+              const raw = consumeScratchpad();
+              if (raw) {
+                const matchRwy = depAp.runways.find((r) => r.id === raw);
+                if (matchRwy) {
+                  updateAndRecompute((st) => {
+                    st.fms.departureRunway = matchRwy.id;
+                    st.fms.vSpeedsConfirmed = false;
+                  });
+                  return;
+                }
+              }
               updateAndRecompute((st) => {
                 st.fms.runwayCondition = st.fms.runwayCondition === 'DRY' ? 'WET' : 'DRY';
-              }),
+              });
+            },
           },
           {
             leftLabel: { text: 'VR', color: 'dim', small: true },
@@ -915,6 +934,19 @@ export function FmsMcduModal({
             rightLabel: { text: fms.minimumsType, color: 'dim', small: true },
             leftMain: { text: `${arrAp.runwayName} (${fms.ilsFreq})`, color: 'green' },
             rightMain: { text: `${fms.minimumsFt} FT`, color: 'cyan' },
+            onLeft: () => {
+              const raw = consumeScratchpad();
+              const rwys = arrAp.runways;
+              if (rwys.length === 0) return;
+              const match = raw ? rwys.find((r) => r.id === raw) : undefined;
+              const curIdx = rwys.findIndex((r) => r.id === arrAp.runwayName);
+              const nextRwy = match ?? rwys[(curIdx + 1) % rwys.length];
+              updateAndRecompute((st) => {
+                st.fms.arrivalRunway = nextRwy.id;
+                st.fms.ilsFreq = nextRwy.ilsFreq;
+                st.fms.ilsCourseDeg = nextRwy.headingDeg;
+              });
+            },
             onRight: () => {
               const raw = consumeScratchpad();
               if (!raw) {
@@ -2110,6 +2142,29 @@ export function FmsMcduModal({
                     </span>
                   </div>
 
+                  {/* Takeoff Runway Selector */}
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t.route.depRunway} ({depAp.icao})
+                    </label>
+                    <select
+                      value={depAp.runwayName}
+                      onChange={(e) =>
+                        updateAndRecompute((st) => {
+                          st.fms.departureRunway = e.target.value;
+                          st.fms.vSpeedsConfirmed = false;
+                        })
+                      }
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-mono-tabular font-semibold text-sky-300 focus:border-sky-500 focus:outline-none cursor-pointer"
+                    >
+                      {depAp.runways.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          RWY {r.id} · {String(Math.round(r.headingDeg)).padStart(3, '0')}° · {r.lengthM}m
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   {/* Flaps & Runway Condition */}
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
@@ -2490,7 +2545,31 @@ export function FmsMcduModal({
                     </div>
                   </div>
 
-                  <div className="space-y-1 text-xs font-mono-tabular border-t border-slate-800 pt-2">
+                  <div className="space-y-1.5 text-xs font-mono-tabular border-t border-slate-800 pt-2">
+                    <div>
+                      <label className="block text-[11px] font-sans text-slate-400 mb-1">
+                        {t.route.arrRunway} ({arrAp.icao})
+                      </label>
+                      <select
+                        value={arrAp.runwayName}
+                        onChange={(e) => {
+                          const chosen = arrAp.runways.find((r) => r.id === e.target.value);
+                          if (!chosen) return;
+                          updateAndRecompute((st) => {
+                            st.fms.arrivalRunway = chosen.id;
+                            st.fms.ilsFreq = chosen.ilsFreq;
+                            st.fms.ilsCourseDeg = chosen.headingDeg;
+                          });
+                        }}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-mono-tabular font-semibold text-emerald-300 focus:border-emerald-500 focus:outline-none cursor-pointer"
+                      >
+                        {arrAp.runways.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            RWY {r.id} · {String(Math.round(r.headingDeg)).padStart(3, '0')}° · {r.lengthM}m · ILS {r.ilsFreq}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">ILS {arrAp.icao} RWY {arrAp.runwayName}</span>
                       <span className="text-fuchsia-300">{fms.ilsFreq} · {String(Math.round(fms.ilsCourseDeg)).padStart(3, '0')}°</span>

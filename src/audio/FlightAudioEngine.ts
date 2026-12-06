@@ -123,10 +123,16 @@ export class FlightAudioEngine {
 
     const interiorDamp = isInterior ? 0.52 : 1.0;
     const avgN1 = (state.eng1N1 + state.eng2N1) * 0.5;
-    const engActive = state.eng1Running || state.eng2Running || avgN1 > 1;
+    const starterOrApu = Math.max(
+      state.eng1N2 * 0.22,
+      state.eng2N2 * 0.22,
+      state.apuN1 * 0.12,
+    );
+    const effectiveN1 = Math.max(avgN1, starterOrApu);
+    const engActive = state.eng1Running || state.eng2Running || effectiveN1 > 1;
 
     if (engActive) {
-      const n1Norm = avgN1 / 100;
+      const n1Norm = effectiveN1 / 100;
       const targetEngGain = (0.04 + n1Norm * 0.42) * settings.engineVolume * interiorDamp;
       this.engineGain.gain.setTargetAtTime(targetEngGain, now, 0.08);
       this.jetFilter?.frequency.setTargetAtTime(140 + n1Norm * 650, now, 0.08);

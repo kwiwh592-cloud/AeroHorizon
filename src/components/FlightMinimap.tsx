@@ -9,7 +9,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { AIRPORT_MAP } from '../data/aviationData';
+import {
+  AIRPORT_MAP,
+  getPhysicalRunwayStrips,
+  resolveAirportWithRunway,
+} from '../data/aviationData';
 import { getTranslations } from '../i18n/translations';
 import { Airport, AppLanguage, FlightSchedule, FlightState } from '../types/aviation';
 
@@ -106,8 +110,14 @@ export function FlightMinimap({
 
   const buildRouteNodesFromState = useCallback(() => {
     const fms = stateRef.current.fms;
-    const effDep = (fms?.departureIcao && AIRPORT_MAP[fms.departureIcao]) || depAirport;
-    const effArr = (fms?.arrivalIcao && AIRPORT_MAP[fms.arrivalIcao]) || arrAirport;
+    const effDep = resolveAirportWithRunway(
+      (fms?.departureIcao && AIRPORT_MAP[fms.departureIcao]) || depAirport,
+      fms?.departureRunway,
+    );
+    const effArr = resolveAirportWithRunway(
+      (fms?.arrivalIcao && AIRPORT_MAP[fms.arrivalIcao]) || arrAirport,
+      fms?.arrivalRunway,
+    );
     const wpts = fms?.waypoints?.length ? fms.waypoints : schedule.waypoints;
 
     const nodes: Array<{
@@ -115,6 +125,7 @@ export function FlightMinimap({
       lat: number;
       lon: number;
       kind: 'DEP' | 'ARR' | 'WPT';
+      airport?: Airport;
       runwayHeadingDeg?: number;
       runwayName?: string;
     }> = [];
@@ -124,6 +135,7 @@ export function FlightMinimap({
       lat: effDep.lat,
       lon: effDep.lon,
       kind: 'DEP',
+      airport: effDep,
       runwayHeadingDeg: effDep.runwayHeadingDeg,
       runwayName: effDep.runwayName,
     });
@@ -148,6 +160,7 @@ export function FlightMinimap({
         lat: effArr.lat,
         lon: effArr.lon,
         kind: 'ARR',
+        airport: effArr,
         runwayHeadingDeg: effArr.runwayHeadingDeg,
         runwayName: effArr.runwayName,
       });
@@ -170,10 +183,12 @@ export function FlightMinimap({
   }, []);
 
   const clampedScale = Math.min(1.3, Math.max(0.75, uiScale));
-  const widthPx = Math.min(
-    Math.round((expanded ? 372 : 256) * clampedScale),
-    Math.max(180, viewport.w - 24),
-  );
+  const rawWidthPx = Math.round((expanded ? 372 : 256) * clampedScale);
+  const narrowCapPx =
+    !expanded && viewport.w < 640
+      ? Math.max(184, Math.round((viewport.w - 32) * 0.54))
+      : viewport.w - 24;
+  const widthPx = Math.min(rawWidthPx, Math.max(180, Math.min(viewport.w - 24, narrowCapPx)));
   const heightPx = Math.min(
     Math.round((expanded ? 256 : 176) * clampedScale),
     Math.max(120, Math.round(viewport.h * 0.42)),
@@ -451,27 +466,39 @@ export function FlightMinimap({
           const isDep = node.kind === 'DEP';
           const color = isDep ? '#38bdf8' : '#34d399';
 
-          // Runway alignment bar
-          if (node.runwayHeadingDeg !== undefined) {
-            const rad = (node.runwayHeadingDeg * Math.PI) / 180;
-            const rLen = curZoom >= 12 ? 18 : 10;
-            ctx.save();
-            ctx.translate(pt.x, pt.y);
-            ctx.rotate(rad);
-            ctx.strokeStyle = '#0f172a';
-            ctx.lineWidth = 6;
-            ctx.beginPath();
-            ctx.moveTo(0, -rLen);
-            ctx.lineTo(0, rLen);
-            ctx.stroke();
+          // Runway alignment bars (draw all physical runways at zoomed-in views)
+          if (node.airport) {
+            const strips = getPhysicalRunwayStrips(node.airport);
+            const mPerPx =
+              (156543.03392 * Math.cos((node.lat * Math.PI) / 180)) / Math.pow(2, curZoom);
+            for (const strip of strips) {
+              const isSelected =
+                strip.primary.id === node.runwayName || strip.reciprocal?.id === node.runwayName;
+              const rad = (strip.primary.headingDeg * Math.PI) / 180;
+              const useReal = curZoom >= 12;
+              const rLen = useReal
+                ? Math.max(9, (strip.primary.lengthM * 0.5) / mPerPx)
+                : 10;
+              const offX = useReal ? strip.offsetEastM / mPerPx : Math.max(-5, Math.min(5, strip.offsetEastM / 250));
+              const offY = useReal ? -strip.offsetNorthM / mPerPx : Math.max(-5, Math.min(5, -strip.offsetNorthM / 250));
+              ctx.save();
+              ctx.translate(pt.x + offX, pt.y + offY);
+              ctx.rotate(rad);
+              ctx.strokeStyle = '#0f172a';
+              ctx.lineWidth = isSelected ? 6 : 4;
+              ctx.beginPath();
+              ctx.moveTo(0, -rLen);
+              ctx.lineTo(0, rLen);
+              ctx.stroke();
 
-            ctx.strokeStyle = color;
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.moveTo(0, -rLen + 1);
-            ctx.lineTo(0, rLen - 1);
-            ctx.stroke();
-            ctx.restore();
+              ctx.strokeStyle = isSelected ? color : 'rgba(148, 163, 184, 0.72)';
+              ctx.lineWidth = isSelected ? 3 : 1.8;
+              ctx.beginPath();
+              ctx.moveTo(0, -rLen + 1);
+              ctx.lineTo(0, rLen - 1);
+              ctx.stroke();
+              ctx.restore();
+            }
           }
 
           ctx.fillStyle = color;
@@ -625,8 +652,8 @@ export function FlightMinimap({
       }}
     >
       {/* Minimap Top Toolbar */}
-      <div className="flex items-center justify-between gap-1 border-b border-white/10 px-2.5 py-1.5">
-        <div className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-center justify-between gap-1 border-b border-white/10 px-2 py-1.5">
+        <div className="flex items-center gap-1 min-w-0">
           <MapIcon className="h-3.5 w-3.5 text-sky-400 shrink-0" />
           <span className="font-mono-tabular text-[11px] font-semibold text-white truncate">
             {liveDepIcao} → {liveArrIcao}
@@ -638,54 +665,54 @@ export function FlightMinimap({
             onClick={handleZoomIn}
             disabled={zoom >= MAX_ZOOM}
             title={t.zoomIn}
-            className="flex h-6 w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+            className="flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
           >
-            <ZoomIn className="h-3.5 w-3.5" />
+            <ZoomIn className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           </button>
           <button
             onClick={handleZoomOut}
             disabled={zoom <= MIN_ZOOM}
             title={t.zoomOut}
-            className="flex h-6 w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+            className="flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
           >
-            <ZoomOut className="h-3.5 w-3.5" />
+            <ZoomOut className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           </button>
           <button
             onClick={handleCenterAircraft}
             title={t.followAircraft}
-            className={`flex h-6 w-6 items-center justify-center rounded cursor-pointer ${
+            className={`flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded cursor-pointer ${
               followAircraft
                 ? 'bg-sky-500/20 text-sky-400'
                 : 'text-slate-300 hover:bg-slate-800 hover:text-white'
             }`}
           >
-            <Crosshair className="h-3.5 w-3.5" />
+            <Crosshair className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           </button>
           <button
             onClick={fitFullRoute}
             title={t.fitRoute}
-            className="flex h-6 w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            className="flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
           >
-            <Route className="h-3.5 w-3.5" />
+            <Route className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           </button>
           <button
             onClick={() => setExpanded((v) => !v)}
             title={expanded ? t.shrinkPanel : t.expandPanel}
-            className="flex h-6 w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            className="flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
           >
             {expanded ? (
-              <Minimize2 className="h-3.5 w-3.5" />
+              <Minimize2 className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
             ) : (
-              <Maximize2 className="h-3.5 w-3.5" />
+              <Maximize2 className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
             )}
           </button>
           <button
             onClick={() => setIsOpen(false)}
             title={t.hideTitle}
-            className="flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-semibold text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            className="flex h-5 sm:h-6 items-center gap-1 rounded px-1 sm:px-1.5 text-[10px] font-semibold text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
           >
             <EyeOff className="h-3 w-3" />
-            <span>{t.hideBtn}</span>
+            {widthPx >= 235 && <span>{t.hideBtn}</span>}
           </button>
         </div>
       </div>

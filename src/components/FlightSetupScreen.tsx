@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CloudRain,
   Compass,
+  Map as MapIcon,
   MapPin,
   Navigation,
   PlaneTakeoff,
@@ -18,13 +19,20 @@ import {
   buildCustomRouteWaypoints,
   FLIGHT_SCHEDULES,
   haversineDistanceNm,
+  resolveAirportWithRunway,
 } from '../data/aviationData';
 import {
   getLocalizedAircraftDesc,
   getLocalizedScheduleDesc,
   getTranslations,
 } from '../i18n/translations';
-import { fetchLiveWeather, getPresetWeather } from '../services/weatherService';
+import {
+  buildCustomWeather,
+  CustomWeatherParams,
+  extractCustomParams,
+  fetchLiveWeather,
+  getPresetWeather,
+} from '../services/weatherService';
 import {
   AircraftId,
   AppLanguage,
@@ -34,12 +42,16 @@ import {
   WeatherPreset,
 } from '../types/aviation';
 import { AircraftShowcaseCanvas } from './AircraftShowcaseCanvas';
+import { AirportMapPickerModal } from './AirportMapPickerModal';
+import { CustomWeatherControls } from './CustomWeatherPanel';
 
 export interface FlightLaunchConfig {
   aircraftId: AircraftId;
   liveryIndex: number;
   departureIcao: string;
   arrivalIcao: string;
+  departureRunway?: string;
+  arrivalRunway?: string;
   schedule: FlightSchedule;
   phase: FlightPhaseStart;
   weather: WeatherData;
@@ -61,6 +73,7 @@ const WEATHER_PRESET_ORDER: WeatherPreset[] = [
   WeatherPreset.FOG,
   WeatherPreset.SUNSET,
   WeatherPreset.NIGHT,
+  WeatherPreset.CUSTOM,
 ];
 
 const PHASE_ORDER: FlightPhaseStart[] = [
@@ -83,19 +96,34 @@ export function FlightSetupScreen({
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>(FLIGHT_SCHEDULES[0].id);
   const [depIcao, setDepIcao] = useState<string>('VVTS');
   const [arrIcao, setArrIcao] = useState<string>('VVDN');
+  const [depRunway, setDepRunway] = useState<string>(
+    FLIGHT_SCHEDULES[0].departureRunway ?? AIRPORT_MAP[FLIGHT_SCHEDULES[0].departureIcao]?.runwayName ?? '25L',
+  );
+  const [arrRunway, setArrRunway] = useState<string>(
+    FLIGHT_SCHEDULES[0].arrivalRunway ?? AIRPORT_MAP[FLIGHT_SCHEDULES[0].arrivalIcao]?.runwayName ?? '29L',
+  );
   const [cruiseAltFt, setCruiseAltFt] = useState<number>(32000);
   const [phase, setPhase] = useState<FlightPhaseStart>(FlightPhaseStart.RUNWAY);
   const [weatherPreset, setWeatherPreset] = useState<WeatherPreset>(WeatherPreset.LIVE);
   const [weatherData, setWeatherData] = useState<WeatherData>(() =>
     getPresetWeather(WeatherPreset.SCATTERED, AIRPORTS[0], language),
   );
+  const [customWeatherParams, setCustomWeatherParams] = useState<CustomWeatherParams>(() =>
+    extractCustomParams(getPresetWeather(WeatherPreset.CUSTOM, AIRPORTS[0], language)),
+  );
   const [loadingWeather, setLoadingWeather] = useState(false);
+  const [airportMapOpen, setAirportMapOpen] = useState<'dep' | 'arr' | null>(null);
 
   const aircraft = AIRCRAFT_FLEET[aircraftId];
 
   const activeSchedule = useMemo<FlightSchedule>(() => {
     if (routeMode === 'schedule') {
-      return FLIGHT_SCHEDULES.find((s) => s.id === selectedScheduleId) ?? FLIGHT_SCHEDULES[0];
+      const baseSched = FLIGHT_SCHEDULES.find((s) => s.id === selectedScheduleId) ?? FLIGHT_SCHEDULES[0];
+      return {
+        ...baseSched,
+        departureRunway: depRunway,
+        arrivalRunway: arrRunway,
+      };
     }
     const dep = AIRPORT_MAP[depIcao] ?? AIRPORTS[0];
     const arr = AIRPORT_MAP[arrIcao] ?? AIRPORTS[1];
@@ -105,15 +133,25 @@ export function FlightSetupScreen({
       airline: aircraft.liveries[liveryIndex % aircraft.liveries.length].name,
       departureIcao: dep.icao,
       arrivalIcao: arr.icao,
+      departureRunway: depRunway,
+      arrivalRunway: arrRunway,
       recommendedAircraft: aircraftId,
       cruiseAltFt,
       waypoints: buildCustomRouteWaypoints(dep, arr, cruiseAltFt),
       description: t.customDesc(dep.city, dep.icao, arr.city, arr.icao),
     };
-  }, [routeMode, selectedScheduleId, depIcao, arrIcao, cruiseAltFt, aircraft, liveryIndex, aircraftId, t]);
+  }, [routeMode, selectedScheduleId, depIcao, arrIcao, depRunway, arrRunway, cruiseAltFt, aircraft, liveryIndex, aircraftId, t]);
 
-  const depAirport = AIRPORT_MAP[activeSchedule.departureIcao] ?? AIRPORTS[0];
-  const arrAirport = AIRPORT_MAP[activeSchedule.arrivalIcao] ?? AIRPORTS[1];
+  const depBaseAirport = AIRPORT_MAP[activeSchedule.departureIcao] ?? AIRPORTS[0];
+  const arrBaseAirport = AIRPORT_MAP[activeSchedule.arrivalIcao] ?? AIRPORTS[1];
+  const depAirport = useMemo(
+    () => resolveAirportWithRunway(depBaseAirport, depRunway),
+    [depBaseAirport, depRunway],
+  );
+  const arrAirport = useMemo(
+    () => resolveAirportWithRunway(arrBaseAirport, arrRunway),
+    [arrBaseAirport, arrRunway],
+  );
 
   const routeDistanceNm = useMemo(() => {
     if (depAirport.icao === arrAirport.icao) return 32;
@@ -133,6 +171,9 @@ export function FlightSetupScreen({
           setLoadingWeather(false);
         }
       });
+    } else if (weatherPreset === WeatherPreset.CUSTOM) {
+      setWeatherData(buildCustomWeather(customWeatherParams, depAirport, language));
+      setLoadingWeather(false);
     } else {
       setWeatherData(getPresetWeather(weatherPreset, depAirport, language));
       setLoadingWeather(false);
@@ -140,12 +181,18 @@ export function FlightSetupScreen({
     return () => {
       cancelled = true;
     };
-  }, [depAirport, weatherPreset, language]);
+  }, [depAirport, weatherPreset, language, customWeatherParams]);
 
   const handleSelectSchedule = (sched: FlightSchedule) => {
     setSelectedScheduleId(sched.id);
     setDepIcao(sched.departureIcao);
     setArrIcao(sched.arrivalIcao);
+    setDepRunway(
+      sched.departureRunway ?? AIRPORT_MAP[sched.departureIcao]?.runwayName ?? '25L',
+    );
+    setArrRunway(
+      sched.arrivalRunway ?? AIRPORT_MAP[sched.arrivalIcao]?.runwayName ?? '29L',
+    );
     setCruiseAltFt(sched.cruiseAltFt);
   };
 
@@ -195,6 +242,8 @@ export function FlightSetupScreen({
                 liveryIndex,
                 departureIcao: depAirport.icao,
                 arrivalIcao: arrAirport.icao,
+                departureRunway: depAirport.runwayName,
+                arrivalRunway: arrAirport.runwayName,
                 schedule: activeSchedule,
                 phase,
                 weather: weatherData,
@@ -367,7 +416,17 @@ export function FlightSetupScreen({
                     {t.presetMode}
                   </button>
                   <button
-                    onClick={() => setRouteMode('custom')}
+                    onClick={() => {
+                      setRouteMode('custom');
+                      const nextDep = AIRPORT_MAP[depIcao] ?? AIRPORTS[0];
+                      const nextArr = AIRPORT_MAP[arrIcao] ?? AIRPORTS[1];
+                      if (!nextDep.runways.some((r) => r.id === depRunway)) {
+                        setDepRunway(nextDep.runwayName);
+                      }
+                      if (!nextArr.runways.some((r) => r.id === arrRunway)) {
+                        setArrRunway(nextArr.runwayName);
+                      }
+                    }}
                     className={`rounded-md px-3 py-1 text-xs font-semibold cursor-pointer ${
                       routeMode === 'custom'
                         ? 'bg-sky-500 text-slate-950'
@@ -410,78 +469,130 @@ export function FlightSetupScreen({
                   })}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="text-xs text-slate-400 flex items-center gap-1">
-                      <MapPin className="h-3.5 w-3.5 text-sky-400" />
-                      <span>{t.depAirportLabel}</span>
-                    </label>
-                    <select
-                      value={depIcao}
-                      onChange={(e) => setDepIcao(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
-                    >
-                      {AIRPORTS.map((ap) => (
-                        <option key={ap.icao} value={ap.icao}>
-                          {ap.icao} · {ap.city} ({ap.iata})
-                        </option>
-                      ))}
-                    </select>
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs text-slate-400 flex items-center justify-between gap-1">
+                        <span className="flex items-center gap-1">
+                          <MapPin className="h-3.5 w-3.5 text-sky-400" />
+                          <span>{t.depAirportLabel}</span>
+                        </span>
+                      </label>
+                      <select
+                        value={depIcao}
+                        onChange={(e) => {
+                          const nextIcao = e.target.value;
+                          setDepIcao(nextIcao);
+                          const ap = AIRPORT_MAP[nextIcao];
+                          if (ap) setDepRunway(ap.runwayName);
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                      >
+                        {AIRPORTS.map((ap) => (
+                          <option key={ap.icao} value={ap.icao}>
+                            {ap.icao} · {ap.city} ({ap.iata})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs text-slate-400 flex items-center justify-between gap-1">
+                        <span className="flex items-center gap-1">
+                          <Navigation className="h-3.5 w-3.5 text-emerald-400" />
+                          <span>{t.arrAirportLabel}</span>
+                        </span>
+                      </label>
+                      <select
+                        value={arrIcao}
+                        onChange={(e) => {
+                          const nextIcao = e.target.value;
+                          setArrIcao(nextIcao);
+                          const ap = AIRPORT_MAP[nextIcao];
+                          if (ap) setArrRunway(ap.runwayName);
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                      >
+                        {AIRPORTS.map((ap) => (
+                          <option key={ap.icao} value={ap.icao}>
+                            {ap.icao} · {ap.city} ({ap.iata})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs text-slate-400 flex items-center gap-1">
+                        <Compass className="h-3.5 w-3.5 text-amber-400" />
+                        <span>{t.cruiseAltLabel}</span>
+                      </label>
+                      <select
+                        value={cruiseAltFt}
+                        onChange={(e) => setCruiseAltFt(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none font-mono-tabular"
+                      >
+                        {[8000, 14000, 24000, 32000, 36000].map((alt) => (
+                          <option key={alt} value={alt}>
+                            FL{Math.round(alt / 100)} ({alt.toLocaleString(numberLocale)} ft)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="text-xs text-slate-400 flex items-center gap-1">
-                      <Navigation className="h-3.5 w-3.5 text-emerald-400" />
-                      <span>{t.arrAirportLabel}</span>
-                    </label>
-                    <select
-                      value={arrIcao}
-                      onChange={(e) => setArrIcao(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3.5 py-2.5">
+                    <span className="text-xs text-slate-400">{t.openAirportMapHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAirportMapOpen('dep')}
+                      className="inline-flex items-center gap-2 rounded-lg border border-sky-500/60 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      {AIRPORTS.map((ap) => (
-                        <option key={ap.icao} value={ap.icao}>
-                          {ap.icao} · {ap.city} ({ap.iata})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs text-slate-400 flex items-center gap-1">
-                      <Compass className="h-3.5 w-3.5 text-amber-400" />
-                      <span>{t.cruiseAltLabel}</span>
-                    </label>
-                    <select
-                      value={cruiseAltFt}
-                      onChange={(e) => setCruiseAltFt(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none font-mono-tabular"
-                    >
-                      {[8000, 14000, 24000, 32000, 36000].map((alt) => (
-                        <option key={alt} value={alt}>
-                          FL{Math.round(alt / 100)} ({alt.toLocaleString(numberLocale)} ft)
-                        </option>
-                      ))}
-                    </select>
+                      <MapIcon className="h-4 w-4" />
+                      <span>{t.openAirportMapBtn}</span>
+                    </button>
                   </div>
                 </div>
               )}
 
               {/* Flight Plan Waypoints & Summary */}
               <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3.5 space-y-3">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div>
-                    <div className="text-slate-500">{t.depRunwayLabel}</div>
-                    <div className="font-mono-tabular font-semibold text-white">
-                      {depAirport.icao} RWY {depAirport.runwayName} ({depAirport.runwayHeadingDeg}°)
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-slate-500">
+                      <span>{t.depRunwayLabel} ({depAirport.icao})</span>
+                      <span className="text-[11px] text-slate-400">{t.runwaysCount(depBaseAirport.runways.length)}</span>
                     </div>
+                    <select
+                      value={depAirport.runwayName}
+                      onChange={(e) => setDepRunway(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-sky-300 focus:border-sky-500 focus:outline-none cursor-pointer"
+                    >
+                      {depBaseAirport.runways.map((rwy) => (
+                        <option key={rwy.id} value={rwy.id}>
+                          RWY {rwy.id} · {String(Math.round(rwy.headingDeg)).padStart(3, '0')}° · {rwy.lengthM}×{rwy.widthM}m
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <div>
-                    <div className="text-slate-500">{t.arrRunwayLabel}</div>
-                    <div className="font-mono-tabular font-semibold text-white">
-                      {arrAirport.icao} RWY {arrAirport.runwayName} · ILS {arrAirport.ilsFreq}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-slate-500">
+                      <span>{t.arrRunwayLabel} ({arrAirport.icao})</span>
+                      <span className="text-[11px] text-slate-400">{t.runwaysCount(arrBaseAirport.runways.length)}</span>
                     </div>
+                    <select
+                      value={arrAirport.runwayName}
+                      onChange={(e) => setArrRunway(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-emerald-300 focus:border-emerald-500 focus:outline-none cursor-pointer"
+                    >
+                      {arrBaseAirport.runways.map((rwy) => (
+                        <option key={rwy.id} value={rwy.id}>
+                          RWY {rwy.id} · {String(Math.round(rwy.headingDeg)).padStart(3, '0')}° · {rwy.lengthM}m · ILS {rwy.ilsFreq}
+                        </option>
+                      ))}
+                    </select>
                   </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3 text-xs pt-1 border-t border-slate-800/60">
                   <div>
                     <div className="text-slate-500">{t.distTimeLabel}</div>
                     <div className="font-mono-tabular font-semibold text-sky-400">
@@ -542,7 +653,12 @@ export function FlightSetupScreen({
                 {WEATHER_PRESET_ORDER.map((id) => (
                   <button
                     key={id}
-                    onClick={() => setWeatherPreset(id)}
+                    onClick={() => {
+                      if (id === WeatherPreset.CUSTOM && weatherPreset !== WeatherPreset.CUSTOM) {
+                        setCustomWeatherParams(extractCustomParams(weatherData));
+                      }
+                      setWeatherPreset(id);
+                    }}
                     className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                       weatherPreset === id
                         ? 'border-sky-500 bg-sky-500/20 text-white'
@@ -553,6 +669,18 @@ export function FlightSetupScreen({
                   </button>
                 ))}
               </div>
+
+              {weatherPreset === WeatherPreset.CUSTOM && (
+                <div className="rounded-lg border border-sky-500/30 bg-slate-950/55 p-3.5">
+                  <CustomWeatherControls
+                    params={customWeatherParams}
+                    runwayHeadingDeg={depAirport.runwayHeadingDeg}
+                    language={language}
+                    onChange={setCustomWeatherParams}
+                    compact
+                  />
+                </div>
+              )}
 
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -600,6 +728,25 @@ export function FlightSetupScreen({
           </section>
         </div>
       </div>
+      {/* Interactive Airport Route Selection Map Modal */}
+      {airportMapOpen && (
+        <AirportMapPickerModal
+          depIcao={depIcao}
+          arrIcao={arrIcao}
+          depRunway={depAirport.runwayName}
+          arrRunway={arrAirport.runwayName}
+          initialTarget={airportMapOpen}
+          language={language}
+          onApply={(nextDep, nextArr, nextDepRwy, nextArrRwy) => {
+            setDepIcao(nextDep);
+            setArrIcao(nextArr);
+            setDepRunway(nextDepRwy);
+            setArrRunway(nextArrRwy);
+            setAirportMapOpen(null);
+          }}
+          onClose={() => setAirportMapOpen(null)}
+        />
+      )}
     </div>
   );
 }

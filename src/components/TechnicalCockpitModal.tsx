@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Compass, Minus, Navigation, Plus, X } from 'lucide-react';
-import { AIRPORT_MAP } from '../data/aviationData';
+import {
+  AIRPORT_MAP,
+  resolveAirportWithRunway,
+} from '../data/aviationData';
 import { getTranslations } from '../i18n/translations';
 import { executeDirectToWaypoint } from '../sim/FmsSystem';
 import {
@@ -54,8 +57,14 @@ export function TechnicalCockpitModal({
     let raf = 0;
     const loop = () => {
       const s = stateRef.current;
-      const liveDep = AIRPORT_MAP[s.fms.departureIcao] ?? depAirport;
-      const liveArr = AIRPORT_MAP[s.fms.arrivalIcao] ?? arrAirport;
+      const liveDep = resolveAirportWithRunway(
+        AIRPORT_MAP[s.fms.departureIcao] ?? depAirport,
+        s.fms.departureRunway,
+      );
+      const liveArr = resolveAirportWithRunway(
+        AIRPORT_MAP[s.fms.arrivalIcao] ?? arrAirport,
+        s.fms.arrivalRunway,
+      );
       if (pfdCanvasRef.current) {
         const ctx = pfdCanvasRef.current.getContext('2d');
         if (ctx) renderPFD(ctx, s, aircraft, weather, liveArr);
@@ -66,7 +75,7 @@ export function TechnicalCockpitModal({
       }
       if (ecamCanvasRef.current) {
         const ctx = ecamCanvasRef.current.getContext('2d');
-        if (ctx) renderECAM(ctx, s, aircraft);
+        if (ctx) renderECAM(ctx, s, aircraft, schedule, liveDep, liveArr, weather);
       }
       if (telemetryRef.current) {
         const xtkSide = s.crossTrackNm >= 0 ? 'R' : 'L';
@@ -74,9 +83,11 @@ export function TechnicalCockpitModal({
           <div><span class="text-slate-400">IAS / TAS / GS:</span> <span class="text-white">${Math.round(s.iasKts)} / ${Math.round(s.tasKts)} / ${Math.round(s.groundSpeedKts)} KT</span></div>
           <div><span class="text-slate-400">MACH / ALT:</span> <span class="text-white">M${s.mach.toFixed(2)} · ${Math.round(s.altitudeFt)} FT</span></div>
           <div><span class="text-slate-400">AOA / SLIP:</span> <span class="text-white">${s.aoaDeg.toFixed(1)}° / ${s.sideslipDeg.toFixed(1)}°</span></div>
-          <div><span class="text-slate-400">G-LOAD / XTK:</span> <span class="text-white">${s.gForce.toFixed(2)} G · ${Math.abs(s.crossTrackNm).toFixed(2)} NM ${xtkSide}</span></div>
-          <div><span class="text-slate-400">LIFT / DRAG / THR:</span> <span class="text-sky-400">${s.liftKn.toFixed(0)} / ${s.dragKn.toFixed(0)} / ${s.thrustKn.toFixed(0)} kN</span></div>
-          <div><span class="text-slate-400">ABRK / GPS:</span> <span class="text-emerald-400">${s.autobrakeMode} · ${s.lat.toFixed(3)}°, ${s.lon.toFixed(3)}°</span></div>
+          <div><span class="text-slate-400">G-LOAD / V<sub>S</sub>:</span> <span class="text-white">${s.gForce.toFixed(2)} G · ${Math.round(s.vStallCurrentKts)} KT</span></div>
+          <div><span class="text-slate-400">L / D / T / W:</span> <span class="text-sky-400">${s.liftKn.toFixed(0)} / ${s.dragKn.toFixed(0)} / ${s.thrustKn.toFixed(0)} / ${s.weightKn.toFixed(0)} kN</span></div>
+          <div><span class="text-slate-400">CG / TRIM / L:D:</span> <span class="text-emerald-400">${s.cgPctMac.toFixed(1)}% · ${s.stabTrimDeg.toFixed(1)}° · ${s.liftToDrag.toFixed(1)}</span></div>
+          <div><span class="text-slate-400">P<sub>s</sub> / THR LAPSE:</span> <span class="text-amber-300">${Math.round(s.specificExcessPowerFpm)} FPM · ${Math.round(s.thrustLapsePct)}%</span></div>
+          <div><span class="text-slate-400">XTK / GPS:</span> <span class="text-slate-200">${Math.abs(s.crossTrackNm).toFixed(2)} NM ${xtkSide} · ${s.lat.toFixed(2)}°, ${s.lon.toFixed(2)}°</span></div>
         `;
       }
       raf = requestAnimationFrame(loop);

@@ -3,6 +3,7 @@ import {
   AIRPORT_MAP,
   haversineDistanceNm,
   initialBearingDeg,
+  resolveAirportWithRunway,
 } from '../data/aviationData';
 import {
   AircraftSpec,
@@ -12,6 +13,19 @@ import {
   FlightState,
   WeatherData,
 } from '../types/aviation';
+import {
+  computeAtmosphereISA,
+  computeAerodynamicForcesInto,
+  computeCenterOfGravityInto,
+  computeTrimAoaRad,
+  createAerodynamicForces,
+  createAerodynamicInput,
+  createAtmosphereSample,
+  createCenterOfGravityState,
+  GRAVITY_SEA_LEVEL,
+  sampleAtmosphereInto,
+  SEA_LEVEL_RHO,
+} from './AerodynamicsSystem';
 import {
   computeEconSpeedTargets,
   createInitialFmsState,
@@ -25,9 +39,9 @@ const FT_TO_M = 0.3048;
 const MS_TO_KTS = 1.943844;
 const KTS_TO_MS = 1 / MS_TO_KTS;
 const METERS_PER_DEG_LAT = 111320;
-const GRAVITY = 9.80665;
+const GRAVITY = GRAVITY_SEA_LEVEL;
 
-// Reusable math objects (Zero-GC in animation loop)
+// Reusable math & aerodynamics objects (Zero-GC in animation loop)
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _quat = new THREE.Quaternion();
 const _invQuat = new THREE.Quaternion();
@@ -41,6 +55,9 @@ const _relAirLocal = new THREE.Vector3();
 const _forceWorld = new THREE.Vector3();
 const _liftDir = new THREE.Vector3();
 const _dragDir = new THREE.Vector3();
+const _atmoSample = createAtmosphereSample();
+const _aeroInput = createAerodynamicInput();
+const _aeroForces = createAerodynamicForces();
 
 export function latLonToWorldXZ(
   lat: number,
@@ -76,30 +93,6 @@ function angleDiffDeg(target: number, current: number): number {
   return ((target - current + 540) % 360) - 180;
 }
 
-function computeAirDensity(altM: number, seaLevelTempC = 15): { rho: number; speedOfSound: number } {
-  const h = Math.max(0, altM);
-  const tempK = Math.max(216.65, 273.15 + seaLevelTempC - 0.0065 * h);
-  const pressureRatio = Math.pow(Math.max(0.05, 1 - 2.25577e-5 * h), 5.25588);
-  const rho = 1.225 * pressureRatio * (288.15 / tempK);
-  const speedOfSound = Math.sqrt(1.4 * 287.05 * tempK);
-  return { rho, speedOfSound };
-}
-
-function computeTrimAoaRad(
-  aircraft: AircraftSpec,
-  massKg: number,
-  qDyn: number,
-  flapsActual: number,
-  rollRad = 0,
-): number {
-  const bankLoadFactor = 1 / Math.max(0.5, Math.cos(rollRad));
-  const requiredLiftN = massKg * GRAVITY * bankLoadFactor;
-  const denom = Math.max(12000, qDyn * aircraft.wingAreaM2);
-  const clReq = requiredLiftN / denom;
-  const aoaRad = (clReq - aircraft.cl0 - flapsActual * 0.85) / aircraft.clAlpha;
-  return THREE.MathUtils.clamp(aoaRad, -0.06, 0.24);
-}
-
 export function createInitialFlightState(
   aircraft: AircraftSpec,
   depAirport: Airport,
@@ -111,12 +104,16 @@ export function createInitialFlightState(
   const rwyHdgRad = depAirport.runwayHeadingDeg * DEG2RAD;
   const arrHdgRad = arrAirport.runwayHeadingDeg * DEG2RAD;
 
-  // Base state on departure runway
-  let x = 0;
-  let z = 0;
+  // Base state on selected departure takeoff runway (lineup ~36% behind runway center so full takeoff distance lies ahead)
+  const depOffsetX = depAirport.activeRunwayOffsetEastM ?? 0;
+  const depOffsetZ = -(depAirport.activeRunwayOffsetNorthM ?? 0);
+  const lineupBackM = depAirport.runwayLengthM * 0.36;
+  let x = depOffsetX - Math.sin(rwyHdgRad) * lineupBackM;
+  let z = depOffsetZ + Math.cos(rwyHdgRad) * lineupBackM;
   let y = 0;
-  let lat = depAirport.lat;
-  let lon = depAirport.lon;
+  const initLl = worldXZToLatLon(x, z, depAirport.lat, depAirport.lon);
+  let lat = initLl.lat;
+  let lon = initLl.lon;
   let heading = rwyHdgRad;
   let pitch = 0;
   let roll = 0;
@@ -125,18 +122,43 @@ export function createInitialFlightState(
   let vz = 0;
   let gearDown = true;
   let gearPosition = 1;
+  let gearDoorPosition = 0;
+  let gearNoseCompression = 0.44;
+  let gearLeftCompression = 0.52;
+  let gearRightCompression = 0.52;
+  const gearNoseSteerDeg = 0;
+  let gearBogieTiltDeg = 0;
   let flapsDetent = 1;
   let flapsActual = 0.25;
   let throttle = 0;
   let parkingBrake = false;
   let batteryOn = true;
   let avionicsOn = true;
+  let apuMasterOn = false;
+  let apuStartSwitch = false;
+  let apuAvail = false;
+  let apuN1 = 0;
+  let apuEgt = weather?.temperatureC ?? 26;
+  let apuGenOn = false;
+  let apuBleedOn = false;
+  let engBleed1On = true;
+  let engBleed2On = true;
+  let crossBleedOpen = false;
+  let packsOn = true;
+  let fuelPumpsOn = true;
+  let eng1StarterOn = false;
+  let eng2StarterOn = false;
+  let eng1FuelOpen = true;
+  let eng2FuelOpen = true;
   let eng1Running = true;
   let eng2Running = true;
   let eng1N1 = 22;
   let eng2N1 = 22;
+  let eng1N2 = 62;
+  let eng2N2 = 62;
   let eng1Egt = 410;
   let eng2Egt = 410;
+  let ductPressurePsi = 30;
   let onGround = true;
   let apMaster = false;
   let apFlightDirector = true;
@@ -179,23 +201,46 @@ export function createInitialFlightState(
     parkingBrake = true;
     batteryOn = false;
     avionicsOn = false;
+    apuMasterOn = false;
+    apuStartSwitch = false;
+    apuAvail = false;
+    apuN1 = 0;
+    apuEgt = weather?.temperatureC ?? 26;
+    apuGenOn = false;
+    apuBleedOn = false;
+    engBleed1On = true;
+    engBleed2On = true;
+    crossBleedOpen = false;
+    packsOn = true;
+    fuelPumpsOn = false;
+    eng1StarterOn = false;
+    eng2StarterOn = false;
+    eng1FuelOpen = false;
+    eng2FuelOpen = false;
     eng1Running = false;
     eng2Running = false;
     eng1N1 = 0;
     eng2N1 = 0;
-    eng1Egt = 26;
-    eng2Egt = 26;
+    eng1N2 = 0;
+    eng2N2 = 0;
+    eng1Egt = weather?.temperatureC ?? 26;
+    eng2Egt = weather?.temperatureC ?? 26;
+    ductPressurePsi = 0;
     landingLights = false;
     strobeLights = false;
     taxiLights = false;
   } else if (phase === FlightPhaseStart.APPROACH) {
-    // 4.5 NM final approach to arrival airport
+    // 4.5 NM final approach aligned with selected landing runway aiming point
     const arrOrigin = latLonToWorldXZ(arrAirport.lat, arrAirport.lon, depAirport.lat, depAirport.lon);
+    const arrCenterX = arrOrigin.x + (arrAirport.activeRunwayOffsetEastM ?? 0);
+    const arrCenterZ = arrOrigin.z - (arrAirport.activeRunwayOffsetNorthM ?? 0);
+    const arrAimX = arrCenterX - Math.sin(arrHdgRad) * (arrAirport.runwayLengthM * 0.34);
+    const arrAimZ = arrCenterZ + Math.cos(arrHdgRad) * (arrAirport.runwayLengthM * 0.34);
     const distM = 4.5 * 1852;
     const backX = -Math.sin(arrHdgRad) * distM;
     const backZ = Math.cos(arrHdgRad) * distM;
-    x = arrOrigin.x + backX;
-    z = arrOrigin.z + backZ;
+    x = arrAimX + backX;
+    z = arrAimZ + backZ;
     const arrElevM = (arrAirport.elevationFt - depAirport.elevationFt) * FT_TO_M;
     const altAglM = 1480 * FT_TO_M; // ~3 deg glideslope at 4.5 NM
     y = Math.max(0, arrElevM) + altAglM;
@@ -204,9 +249,9 @@ export function createInitialFlightState(
     lon = ll.lon;
     heading = arrHdgRad;
 
-    const { rho } = computeAirDensity(y);
+    const { rho } = computeAtmosphereISA(y, weather?.temperatureC ?? 15, weather?.pressureHpa ?? 1013.25);
     const iasTargetMs = (aircraft.vRefKts + 6) * KTS_TO_MS;
-    const tasMs = iasTargetMs / Math.sqrt(rho / 1.225);
+    const tasMs = iasTargetMs / Math.sqrt(rho / SEA_LEVEL_RHO);
     const gsAngleRad = 3.0 * DEG2RAD;
     vx = Math.sin(heading) * tasMs * Math.cos(gsAngleRad);
     vz = -Math.cos(heading) * tasMs * Math.cos(gsAngleRad);
@@ -215,6 +260,11 @@ export function createInitialFlightState(
     onGround = false;
     gearDown = true;
     gearPosition = 1;
+    gearDoorPosition = 0;
+    gearNoseCompression = 0;
+    gearLeftCompression = 0;
+    gearRightCompression = 0;
+    gearBogieTiltDeg = 12.5;
     flapsDetent = 3;
     flapsActual = 0.75;
     // Compute exact equilibrium pitch for 3-deg glideslope
@@ -225,6 +275,8 @@ export function createInitialFlightState(
     throttle = 0.54;
     eng1N1 = 60;
     eng2N1 = 60;
+    eng1N2 = 79;
+    eng2N2 = 79;
     eng1Egt = 550;
     eng2Egt = 550;
     apMaster = true;
@@ -249,15 +301,20 @@ export function createInitialFlightState(
     lon = ll.lon;
     heading = rwyHdgRad;
 
-    const { rho } = computeAirDensity(y);
+    const { rho } = computeAtmosphereISA(y, weather?.temperatureC ?? 15, weather?.pressureHpa ?? 1013.25);
     const iasMs = 265 * KTS_TO_MS;
-    const tasMs = iasMs / Math.sqrt(rho / 1.225);
+    const tasMs = iasMs / Math.sqrt(rho / SEA_LEVEL_RHO);
     vx = Math.sin(heading) * tasMs;
     vz = -Math.cos(heading) * tasMs;
 
     onGround = false;
     gearDown = false;
     gearPosition = 0;
+    gearDoorPosition = 0;
+    gearNoseCompression = 0;
+    gearLeftCompression = 0;
+    gearRightCompression = 0;
+    gearBogieTiltDeg = 0;
     flapsDetent = 0;
     flapsActual = 0;
 
@@ -267,6 +324,8 @@ export function createInitialFlightState(
     throttle = 0.68;
     eng1N1 = 76;
     eng2N1 = 76;
+    eng1N2 = 86;
+    eng2N2 = 86;
     eng1Egt = 630;
     eng2Egt = 630;
     apMaster = true;
@@ -292,9 +351,38 @@ export function createInitialFlightState(
 
   const distDest = haversineDistanceNm(lat, lon, arrAirport.lat, arrAirport.lon);
   const brngDest = initialBearingDeg(lat, lon, arrAirport.lat, arrAirport.lon);
-  const { rho: initRho, speedOfSound: initSos } = computeAirDensity(y);
+  const { rho: initRho, speedOfSound: initSos, gravityMs2: initG } = computeAtmosphereISA(
+    y,
+    weather?.temperatureC ?? 15,
+    weather?.pressureHpa ?? 1013.25,
+  );
   const initTasMs = Math.hypot(vx, vy, vz);
-  const initIasMs = initTasMs * Math.sqrt(initRho / 1.225);
+  const initIasMs = initTasMs * Math.sqrt(initRho / SEA_LEVEL_RHO);
+
+  _aeroInput.tasMs = initTasMs;
+  _aeroInput.altM = y;
+  _aeroInput.aglM = y;
+  _aeroInput.aoaRad = pitch;
+  _aeroInput.sideslipRad = 0;
+  _aeroInput.rollRad = roll;
+  _aeroInput.gForce = 1.0;
+  _aeroInput.totalMassKg = nominalMassKg;
+  _aeroInput.payloadKg = initialFms.payloadKg;
+  _aeroInput.fuelKg = nominalFuelKg;
+  _aeroInput.zfwCgPct = initialFms.zfwCgPct;
+  _aeroInput.elevatorInput = 0;
+  _aeroInput.pitchTrim = initialFms.takeoffTrimDeg;
+  _aeroInput.flapsActual = flapsActual;
+  _aeroInput.gearPosition = gearPosition;
+  _aeroInput.spoilersDetent = 0;
+  _aeroInput.onGround = onGround;
+  const initCg = computeCenterOfGravityInto(
+    aircraft,
+    _aeroInput,
+    aircraft.cl0,
+    initTasMs / initSos,
+    createCenterOfGravityState(),
+  );
 
   return {
     x,
@@ -321,6 +409,18 @@ export function createInitialFlightState(
     liftKn: 0,
     dragKn: 0,
     thrustKn: 0,
+    weightKn: (nominalMassKg * initG) / 1000,
+    liftToDrag: 0,
+    cgPctMac: initCg.cgPctMac,
+    cgOffsetZM: initCg.cgOffsetZM,
+    staticMarginPct: initCg.staticMarginPct,
+    pitchingMomentCm: initCg.pitchingMomentCm,
+    stabTrimDeg: initCg.idealStabTrimDeg,
+    noseGearLoadPct: initCg.noseGearLoadPct,
+    vStallCurrentKts: aircraft.vStallCleanKts,
+    specificExcessPowerFpm: 0,
+    wingFlexRatio: 0,
+    thrustLapsePct: 100,
     stallWarning: false,
     overspeedWarning: false,
     onGround,
@@ -334,18 +434,45 @@ export function createInitialFlightState(
     flapsActual,
     gearDown,
     gearPosition,
+    gearDoorPosition,
+    gearNoseCompression,
+    gearLeftCompression,
+    gearRightCompression,
+    gearNoseSteerDeg,
+    gearBogieTiltDeg,
+    gearMainWheelRadSec: initTasMs > 1 && onGround ? initTasMs / 0.6 : 0,
+    gearNoseWheelRadSec: initTasMs > 1 && onGround ? initTasMs / 0.45 : 0,
     spoilersDetent: 0,
     spoilersArmed: false,
     parkingBrake,
     wheelBrake: 0,
     batteryOn,
     avionicsOn,
+    apuMasterOn,
+    apuStartSwitch,
+    apuAvail,
+    apuN1,
+    apuEgt,
+    apuGenOn,
+    apuBleedOn,
+    engBleed1On,
+    engBleed2On,
+    crossBleedOpen,
+    packsOn,
+    fuelPumpsOn,
+    eng1StarterOn,
+    eng2StarterOn,
+    eng1FuelOpen,
+    eng2FuelOpen,
     eng1Running,
     eng2Running,
     eng1N1,
     eng2N1,
+    eng1N2,
+    eng2N2,
     eng1Egt,
     eng2Egt,
+    ductPressurePsi,
     fuelKg: nominalFuelKg,
     fuelFlowKgH: eng1Running ? 1200 : 0,
     landingLights,
@@ -385,7 +512,57 @@ export function createInitialFlightState(
     flightTimeSec: 0,
     maxAltFt: depAirport.elevationFt + y * M_TO_FT,
     lastTouchdownFpm: null,
+    ecamPage: 'AUTO',
+    ecamAllCycling: false,
+    ecamAllTimerSec: 0,
+    ecamUpperBrightness: 1,
+    ecamLowerBrightness: 1,
+    ecamEmerCancel: false,
+    ecamToConfigTested: false,
+    ecamToConfigTimerSec: 0,
+    ecamClearedMsgs: [],
     fms: initialFms,
+  };
+}
+
+export function computePneumaticDuctPsi(state: FlightState): {
+  leftPsi: number;
+  rightPsi: number;
+  manifoldPsi: number;
+} {
+  const apuSupply = state.apuAvail && state.apuBleedOn ? 41 : 0;
+  const eng1Supply = state.eng1Running && state.engBleed1On ? 38 : 0;
+  const eng2Supply = state.eng2Running && state.engBleed2On ? 38 : 0;
+
+  let leftPsi = Math.max(apuSupply, eng1Supply);
+  let rightPsi = eng2Supply;
+
+  if (state.crossBleedOpen) {
+    const shared = Math.max(leftPsi, rightPsi);
+    leftPsi = shared;
+    rightPsi = shared;
+  }
+
+  // Packs draw bleed air: 1 source with packs ON drops below 24 PSI start threshold (~21 PSI);
+  // dual running engines keep normal ~28 PSI even with packs ON.
+  if (state.packsOn) {
+    const dualEng = eng1Supply > 0 && eng2Supply > 0;
+    const packDrop = dualEng ? 10 : 20;
+    if (leftPsi > 0) leftPsi = Math.max(12, leftPsi - packDrop);
+    if (rightPsi > 0) rightPsi = Math.max(12, rightPsi - packDrop);
+  }
+
+  if (state.eng1StarterOn && !state.eng1Running && leftPsi > 0) {
+    leftPsi = Math.max(0, leftPsi - 4);
+  }
+  if (state.eng2StarterOn && !state.eng2Running && rightPsi > 0) {
+    rightPsi = Math.max(0, rightPsi - 4);
+  }
+
+  return {
+    leftPsi,
+    rightPsi,
+    manifoldPsi: Math.max(leftPsi, rightPsi),
   };
 }
 
@@ -403,42 +580,152 @@ export function stepFlightPhysics(
   const prevSecBucket = Math.floor(state.flightTimeSec);
   state.flightTimeSec += dt;
 
-  // Smooth gear & flaps actuators
+  // Smooth gear door & hydraulic strut actuator sequencing
   const gearTarget = state.gearDown ? 1 : 0;
-  state.gearPosition += (gearTarget - state.gearPosition) * Math.min(1, dt * 1.4);
+  const gearInTransit =
+    (state.gearDown && state.gearPosition < 0.985) ||
+    (!state.gearDown && state.gearPosition > 0.015);
+  const doorTarget = gearInTransit ? 1 : 0;
+  state.gearDoorPosition +=
+    (doorTarget - state.gearDoorPosition) * Math.min(1, dt * (doorTarget > 0.5 ? 4.2 : 2.6));
+  if (!gearInTransit) {
+    state.gearPosition = gearTarget;
+  } else if (state.gearDoorPosition > 0.62) {
+    const rate = state.gearDown ? 0.34 : 0.3;
+    const step = rate * dt;
+    state.gearPosition =
+      gearTarget > state.gearPosition
+        ? Math.min(gearTarget, state.gearPosition + step)
+        : Math.max(gearTarget, state.gearPosition - step);
+  }
   const flapsTarget = state.flapsDetent / 4;
   state.flapsActual += (flapsTarget - state.flapsActual) * Math.min(1, dt * 1.8);
 
-  // Engine N1 & EGT spooling
-  const targetN1_1 = state.eng1Running
-    ? state.reverseThrust && state.onGround
-      ? 68
-      : 21 + state.throttle * 79
-    : 0;
-  const targetN1_2 = state.eng2Running
-    ? state.reverseThrust && state.onGround
-      ? 68
-      : 21 + state.throttle * 79
-    : 0;
-  state.eng1N1 += (targetN1_1 - state.eng1N1) * Math.min(1, dt * 2.2);
-  state.eng2N1 += (targetN1_2 - state.eng2N1) * Math.min(1, dt * 2.2);
+  // Electrical power & APU sequence
+  if (!state.batteryOn) {
+    state.apuStartSwitch = false;
+    state.apuAvail = false;
+    state.apuGenOn = false;
+    if (!state.eng1Running && !state.eng2Running) {
+      state.avionicsOn = false;
+    }
+  }
 
-  const targetEgt1 = state.eng1Running ? 380 + (state.eng1N1 / 100) * 490 : weather.temperatureC;
-  const targetEgt2 = state.eng2Running ? 380 + (state.eng2N1 / 100) * 490 : weather.temperatureC;
-  state.eng1Egt += (targetEgt1 - state.eng1Egt) * Math.min(1, dt * 1.5);
-  state.eng2Egt += (targetEgt2 - state.eng2Egt) * Math.min(1, dt * 1.5);
+  const apuFuelFeed = state.fuelKg > 0 && (state.fuelPumpsOn || state.apuMasterOn);
+  if (state.batteryOn && state.apuMasterOn && state.apuStartSwitch && apuFuelFeed) {
+    state.apuN1 = Math.min(100, state.apuN1 + 18 * dt);
+    const egtPeak = state.apuN1 < 75 ? 590 : 395;
+    const apuTargetEgt = weather.temperatureC + (state.apuN1 / 100) * (egtPeak - weather.temperatureC);
+    state.apuEgt += (apuTargetEgt - state.apuEgt) * Math.min(1, dt * 2.4);
+    if (state.apuN1 >= 95) {
+      state.apuAvail = true;
+      state.apuGenOn = true;
+    }
+  } else {
+    state.apuAvail = false;
+    state.apuGenOn = false;
+    state.apuN1 = Math.max(0, state.apuN1 - 16 * dt);
+    state.apuEgt += (weather.temperatureC - state.apuEgt) * Math.min(1, dt * 1.4);
+  }
+
+  // Pneumatic duct pressure
+  const duct = computePneumaticDuctPsi(state);
+  state.ductPressurePsi += (duct.manifoldPsi - state.ductPressurePsi) * Math.min(1, dt * 5.0);
+
+  // Engine 1 & 2 sequential start, N2 motoring, fuel ignition, and steady spooling
+  const stepSingleEngine = (
+    engNum: 1 | 2,
+    ductPsi: number,
+  ) => {
+    const is1 = engNum === 1;
+    let running = is1 ? state.eng1Running : state.eng2Running;
+    let starterOn = is1 ? state.eng1StarterOn : state.eng2StarterOn;
+    const fuelOpen = is1 ? state.eng1FuelOpen : state.eng2FuelOpen;
+    let n1 = is1 ? state.eng1N1 : state.eng2N1;
+    let n2 = is1 ? state.eng1N2 : state.eng2N2;
+    let egt = is1 ? state.eng1Egt : state.eng2Egt;
+
+    if (running) {
+      if (!fuelOpen || !state.fuelPumpsOn || state.fuelKg <= 0) {
+        running = false;
+      } else {
+        const tgtN1 =
+          state.reverseThrust && state.onGround ? 68 : 21 + state.throttle * 79;
+        const tgtN2 = 62 + ((tgtN1 - 21) / 79) * 35;
+        const tgtEgt = 385 + (n1 / 100) * 485;
+        n1 += (tgtN1 - n1) * Math.min(1, dt * 2.2);
+        n2 += (tgtN2 - n2) * Math.min(1, dt * 2.5);
+        egt += (tgtEgt - egt) * Math.min(1, dt * 1.5);
+      }
+    }
+
+    if (!running) {
+      const canMotor = state.batteryOn && starterOn && ductPsi >= 24;
+      const hasIgnition = canMotor && fuelOpen && state.fuelPumpsOn && state.fuelKg > 0 && n2 >= 18;
+
+      if (hasIgnition) {
+        n2 = Math.min(62, n2 + 11.5 * dt);
+        n1 = Math.min(21, n1 + 5.0 * dt);
+        const targetLightOffEgt = n2 < 45 ? 545 : 410;
+        egt += (targetLightOffEgt - egt) * Math.min(1, dt * 2.2);
+        if (n2 >= 52) {
+          running = true;
+          starterOn = false;
+        }
+      } else if (canMotor) {
+        // Pneumatic starter motoring N2 without fuel
+        n2 += (26 - n2) * Math.min(1, dt * 0.9);
+        n1 += (4.5 - n1) * Math.min(1, dt * 0.8);
+        egt += (weather.temperatureC - egt) * Math.min(1, dt * 1.5);
+      } else {
+        // Spooling down
+        if (!state.batteryOn || ductPsi < 10) {
+          // Valve loses pneumatic assist if unpowered
+        }
+        n2 = Math.max(0, n2 - 8.5 * dt);
+        n1 = Math.max(0, n1 - 7.5 * dt);
+        egt += (weather.temperatureC - egt) * Math.min(1, dt * 1.3);
+      }
+    }
+
+    if (is1) {
+      state.eng1Running = running;
+      state.eng1StarterOn = starterOn;
+      state.eng1N1 = n1;
+      state.eng1N2 = n2;
+      state.eng1Egt = egt;
+    } else {
+      state.eng2Running = running;
+      state.eng2StarterOn = starterOn;
+      state.eng2N1 = n1;
+      state.eng2N2 = n2;
+      state.eng2Egt = egt;
+    }
+  };
+
+  stepSingleEngine(1, duct.leftPsi);
+  stepSingleEngine(2, duct.rightPsi);
 
   const avgN1 = (state.eng1N1 + state.eng2N1) * 0.5;
+  const apuBurnKgH = state.apuN1 > 10 ? 110 : 0;
   state.fuelFlowKgH =
-    state.eng1Running || state.eng2Running ? 450 + Math.pow(avgN1 / 100, 1.8) * 4600 : 0;
+    (state.eng1Running || state.eng2Running ? 450 + Math.pow(avgN1 / 100, 1.8) * 4600 : 0) +
+    apuBurnKgH;
   state.fuelKg = Math.max(0, state.fuelKg - (state.fuelFlowKgH / 3600) * dt);
   if (state.fuelKg <= 0) {
     state.eng1Running = false;
     state.eng2Running = false;
+    state.eng1FuelOpen = false;
+    state.eng2FuelOpen = false;
+    state.apuStartSwitch = false;
+    state.apuAvail = false;
   }
 
-  // Atmosphere (ISA with weather temperature offset)
-  const { rho, speedOfSound } = computeAirDensity(state.y, weather.temperatureC);
+  // Atmosphere (ISA Troposphere + Lower Stratosphere with QNH & temperature offsets)
+  const atmo = sampleAtmosphereInto(state.y, weather.temperatureC, weather.pressureHpa, _atmoSample);
+  const rho = atmo.rho;
+  const speedOfSound = atmo.speedOfSound;
+  const localGravity = atmo.gravityMs2;
 
   // Wind vector (meteorological wind direction is FROM, so air moves toward +180 deg)
   const windToRad = ((weather.windDirectionDeg + 180) % 360) * DEG2RAD;
@@ -501,11 +788,12 @@ export function stepFlightPhysics(
   // Mass & Trim AoA needed for 1G equilibrium flight at current airspeed/flaps
   const totalMassKg = aircraft.emptyMassKg + state.fms.payloadKg + state.fuelKg;
   const qDyn = 0.5 * rho * tasMs * tasMs;
-  const trimAoaRad = computeTrimAoaRad(aircraft, totalMassKg, qDyn, state.flapsActual, state.roll);
+  const trimAoaRad = computeTrimAoaRad(aircraft, totalMassKg, qDyn, state.flapsActual, state.roll, localGravity);
   const trimAoaDeg = trimAoaRad * RAD2DEG;
 
-  // Navigation & ILS calculations (using live FMS arrival airport & route waypoints)
-  const effectiveArrAirport = AIRPORT_MAP[state.fms.arrivalIcao] ?? arrAirport;
+  // Navigation & ILS calculations (using live FMS arrival airport & selected arrival runway)
+  const effectiveArrBase = AIRPORT_MAP[state.fms.arrivalIcao] ?? arrAirport;
+  const effectiveArrAirport = resolveAirportWithRunway(effectiveArrBase, state.fms.arrivalRunway);
   const activeRoute = state.fms.waypoints.length > 0 ? state.fms.waypoints : schedule.waypoints;
   const arrOrigin = latLonToWorldXZ(
     effectiveArrAirport.lat,
@@ -554,14 +842,22 @@ export function stepFlightPhysics(
     }
   }
 
-  // ILS Localizer & Glideslope relative to arrival runway
+  // ILS Localizer & Glideslope relative to selected arrival runway aiming point
   const arrHdgRad = effectiveArrAirport.runwayHeadingDeg * DEG2RAD;
-  const dxArr = state.x - arrOrigin.x;
-  const dzArr = state.z - arrOrigin.z;
   const arrFwdX = Math.sin(arrHdgRad);
   const arrFwdZ = -Math.cos(arrHdgRad);
   const arrRightX = Math.cos(arrHdgRad);
   const arrRightZ = Math.sin(arrHdgRad);
+  const arrAimX =
+    arrOrigin.x +
+    (effectiveArrAirport.activeRunwayOffsetEastM ?? 0) -
+    arrFwdX * (effectiveArrAirport.runwayLengthM * 0.34);
+  const arrAimZ =
+    arrOrigin.z -
+    (effectiveArrAirport.activeRunwayOffsetNorthM ?? 0) -
+    arrFwdZ * (effectiveArrAirport.runwayLengthM * 0.34);
+  const dxArr = state.x - arrAimX;
+  const dzArr = state.z - arrAimZ;
   const alongDistM = dxArr * arrFwdX + dzArr * arrFwdZ;
   const crossDistM = dxArr * arrRightX + dzArr * arrRightZ;
   const distBeforeThresholdM = Math.max(100, -alongDistM);
@@ -786,46 +1082,10 @@ export function stepFlightPhysics(
     cmdYawRate = state.rudderInput * aircraft.yawAuthority * qControl * 0.55;
   }
 
-  // Aerodynamic forces
-  const wingArea = aircraft.wingAreaM2;
-
-  const clMax =
-    aircraft.clMaxClean + (aircraft.clMaxFlapsFull - aircraft.clMaxClean) * state.flapsActual;
-  const critAoaRad = (15.5 + state.flapsActual * 2.5) * DEG2RAD;
-
-  let cl = aircraft.cl0 + aircraft.clAlpha * aoaRad + state.flapsActual * 0.85;
-  if (Math.abs(aoaRad) > critAoaRad) {
-    const excess = Math.abs(aoaRad) - critAoaRad;
-    const stallDrop = Math.min(0.65, excess * 2.4);
-    cl = Math.sign(cl) * Math.max(0.25, clMax * (1 - stallDrop));
-  } else {
-    cl = THREE.MathUtils.clamp(cl, -1.1, clMax);
-  }
-
-  // Ground effect
+  // Aerodynamic forces (Lift, Drag, Weight/Gravity, Thrust) via zero-GC AerodynamicsSystem
   const groundY = getGroundHeightM(state.x, state.z);
   const aglM = Math.max(0, state.y - groundY);
-  const groundEffect = aglM < aircraft.wingspanM ? 1 + 0.16 * (1 - aglM / aircraft.wingspanM) : 1;
-  cl *= groundEffect;
 
-  // Spoilers reduce lift & increase drag
-  const spoilerEff = state.spoilersDetent * (state.onGround ? 1.0 : 0.75);
-  cl *= 1 - spoilerEff * 0.32;
-
-  const cd =
-    aircraft.cd0 +
-    aircraft.inducedDragFactor * cl * cl +
-    state.flapsActual * 0.052 +
-    state.gearPosition * 0.024 +
-    spoilerEff * 0.095;
-
-  const liftN = qDyn * wingArea * cl;
-  const dragN = qDyn * wingArea * cd;
-
-  // Thrust (with FLEX / Boeing Derate support during takeoff roll & initial climb)
-  const eng1Factor = state.eng1Running ? Math.pow(state.eng1N1 / 100, 1.35) : 0;
-  const eng2Factor = state.eng2Running ? Math.pow(state.eng2N1 / 100, 1.35) : 0;
-  const altThrustFactor = Math.pow(rho / 1.225, 0.72);
   let derateScale = 1.0;
   if (
     !state.autoThrottle &&
@@ -845,24 +1105,64 @@ export function stepFlightPhysics(
         state.fms.boeingDerate === 'TO-2' ? 0.84 : state.fms.boeingDerate === 'TO-1' ? 0.91 : 1.0;
     }
   }
-  let thrustN = aircraft.maxThrustN * 0.5 * (eng1Factor + eng2Factor) * altThrustFactor * derateScale;
-  if (state.reverseThrust && state.onGround && (state.eng1Running || state.eng2Running)) {
-    thrustN = -aircraft.maxThrustN * 0.38;
-  }
+
+  _aeroInput.tasMs = tasMs;
+  _aeroInput.altM = state.y;
+  _aeroInput.aglM = aglM;
+  _aeroInput.aoaRad = aoaRad;
+  _aeroInput.sideslipRad = sideslipRad;
+  _aeroInput.rollRad = state.roll;
+  _aeroInput.gForce = state.gForce;
+  _aeroInput.totalMassKg = totalMassKg;
+  _aeroInput.payloadKg = state.fms.payloadKg;
+  _aeroInput.fuelKg = state.fuelKg;
+  _aeroInput.zfwCgPct = state.fms.zfwCgPct;
+  _aeroInput.elevatorInput = state.elevatorInput;
+  _aeroInput.pitchTrim = state.pitchTrim;
+  _aeroInput.flapsActual = state.flapsActual;
+  _aeroInput.gearPosition = state.gearPosition;
+  _aeroInput.spoilersDetent = state.spoilersDetent;
+  _aeroInput.onGround = state.onGround;
+  _aeroInput.eng1Running = state.eng1Running;
+  _aeroInput.eng2Running = state.eng2Running;
+  _aeroInput.eng1N1 = state.eng1N1;
+  _aeroInput.eng2N1 = state.eng2N1;
+  _aeroInput.reverseThrust = state.reverseThrust;
+  _aeroInput.derateScale = derateScale;
+  _aeroInput.seaLevelTempC = weather.temperatureC;
+  _aeroInput.seaLevelQnhHpa = weather.pressureHpa;
+
+  const forces = computeAerodynamicForcesInto(aircraft, _aeroInput, atmo, _aeroForces);
+  const liftN = forces.liftN;
+  const dragN = forces.dragN;
+  const thrustN = forces.thrustN;
+  const weightN = forces.weightN;
 
   state.liftKn = liftN / 1000;
   state.dragKn = dragN / 1000;
   state.thrustKn = thrustN / 1000;
+  state.weightKn = weightN / 1000;
+  state.liftToDrag = forces.liftToDrag;
+  state.cgPctMac = forces.cg.cgPctMac;
+  state.cgOffsetZM = forces.cg.cgOffsetZM;
+  state.staticMarginPct = forces.cg.staticMarginPct;
+  state.pitchingMomentCm = forces.cg.pitchingMomentCm;
+  state.stabTrimDeg = THREE.MathUtils.damp(
+    state.stabTrimDeg,
+    state.apMaster ? forces.cg.idealStabTrimDeg : state.pitchTrim * 0.7 + forces.cg.idealStabTrimDeg * 0.3,
+    4,
+    dt,
+  );
+  state.noseGearLoadPct = forces.cg.noseGearLoadPct;
+  state.vStallCurrentKts = forces.vStallCurrentKts;
+  state.specificExcessPowerFpm = forces.specificExcessPowerFpm;
+  state.wingFlexRatio = forces.wingFlexRatio;
+  state.thrustLapsePct = forces.thrustLapsePct;
+  state.stallWarning = forces.stallWarning;
+  state.overspeedWarning = forces.overspeedWarning;
 
-  // Warnings
-  state.stallWarning =
-    !state.onGround &&
-    (Math.abs(aoaRad) > critAoaRad * 0.92 ||
-      state.iasKts < aircraft.vStallCleanKts * (1 - 0.18 * state.flapsActual));
-  state.overspeedWarning = state.iasKts > aircraft.vMoKts || state.mach > 0.84;
-
-  // Compute force vectors in World Space
-  _forceWorld.set(0, -totalMassKg * GRAVITY, 0);
+  // Compute force vectors in World Space (Gravity + Thrust + Drag + Lift + SideForce)
+  _forceWorld.set(0, -weightN, 0);
   _forceWorld.addScaledVector(_fwd, thrustN);
 
   if (tasMs > 0.5) {
@@ -873,8 +1173,7 @@ export function stepFlightPhysics(
     if (_liftDir.lengthSq() < 0.01) _liftDir.copy(_up);
     _forceWorld.addScaledVector(_liftDir, liftN);
 
-    const sideForceN = -qDyn * wingArea * 0.55 * sideslipRad;
-    _forceWorld.addScaledVector(_right, sideForceN);
+    _forceWorld.addScaledVector(_right, forces.sideForceN);
   }
 
   // Integrate velocity
@@ -887,29 +1186,47 @@ export function stepFlightPhysics(
   state.vz += accelZ * dt;
 
   // G-force load factor along aircraft Up
-  const netLiftAcc = _forceWorld.dot(_up) / totalMassKg + GRAVITY * _up.y;
-  state.gForce += (netLiftAcc / GRAVITY - state.gForce) * Math.min(1, dt * 8);
+  const netLiftAcc = _forceWorld.dot(_up) / totalMassKg + localGravity * _up.y;
+  state.gForce += (netLiftAcc / localGravity - state.gForce) * Math.min(1, dt * 8);
 
   // Integrate position
   state.x += state.vx * dt;
   state.y += state.vy * dt;
   state.z += state.vz * dt;
 
-  // Ground contact & landing gear physics
+  // Ground contact & realistic 3-point oleo-pneumatic landing gear physics
   const newGroundY = getGroundHeightM(state.x, state.z);
   const gearClearanceM = 0.0;
   const wasOnGround = state.onGround;
+  const mainTireRadiusM = aircraft.id === 'B787' ? 0.62 : 0.52;
+  const noseTireRadiusM = aircraft.id === 'B787' ? 0.45 : 0.36;
 
   if (state.y <= newGroundY + gearClearanceM) {
-    if (!wasOnGround && state.vy < -0.5) {
+    const sinkRateMs = -state.vy;
+    if (!wasOnGround && sinkRateMs > 0.35) {
       state.lastTouchdownFpm = Math.round(state.vy * M_TO_FT * 60);
       if (state.spoilersArmed) {
         state.spoilersDetent = 1;
         state.spoilersArmed = false;
       }
+      if (state.gearPosition > 0.65) {
+        // Touchdown oleo shock absorption spike proportional to vertical sink velocity
+        const sinkImpact = THREE.MathUtils.clamp(sinkRateMs / 3.4, 0, 0.85);
+        const rollBias = THREE.MathUtils.clamp(state.roll * 2.5, -0.25, 0.25);
+        state.gearLeftCompression = THREE.MathUtils.clamp(0.36 + sinkImpact * 0.64 - rollBias, 0.1, 1);
+        state.gearRightCompression = THREE.MathUtils.clamp(0.36 + sinkImpact * 0.64 + rollBias, 0.1, 1);
+        if (state.pitch < 0.03) {
+          state.gearNoseCompression = THREE.MathUtils.clamp(0.3 + sinkImpact * 0.55, 0.05, 1);
+        }
+      }
     }
     state.y = newGroundY + gearClearanceM;
-    if (state.vy < 0) state.vy = 0;
+    // Slight damped oleo rebound only on very hard (> 530 fpm) un-flared impacts
+    if (!wasOnGround && sinkRateMs > 2.7 && state.gearPosition > 0.65) {
+      state.vy = Math.min(0.95, (sinkRateMs - 2.6) * 0.24);
+    } else if (state.vy < 0) {
+      state.vy = 0;
+    }
     state.onGround = true;
 
     const groundSpd = Math.hypot(state.vx, state.vz);
@@ -922,12 +1239,18 @@ export function stepFlightPhysics(
             ? 0.4
             : 0.22;
 
+    let appliedDecelMs2 = 0;
+    const brakeEffort = state.parkingBrake ? 1 : Math.max(state.wheelBrake, autobrakeForce > 0 ? autobrakeForce / 0.65 : 0);
+
     if (groundSpd > 0.05) {
-      const rollingMu = 0.014;
-      const brakeMu = state.parkingBrake ? 0.45 : Math.max(state.wheelBrake * 0.38, autobrakeForce);
+      const rollingMu = state.gearPosition > 0.5 ? 0.014 : 0.34;
+      const brakeMu = state.gearPosition > 0.5
+        ? (state.parkingBrake ? 0.45 : Math.max(state.wheelBrake * 0.38, autobrakeForce))
+        : 0.25;
       const totalMu = rollingMu + brakeMu;
       const normalWeight = Math.max(0, totalMassKg * GRAVITY - liftN);
       const decel = (totalMu * normalWeight) / totalMassKg;
+      appliedDecelMs2 = decel;
       const newSpd = Math.max(0, groundSpd - decel * dt);
 
       const fwdDot = state.vx * _fwd.x + state.vz * _fwd.z;
@@ -941,18 +1264,20 @@ export function stepFlightPhysics(
 
     // Ground attitude damping & smooth takeoff rotation
     state.roll *= Math.max(0, 1 - dt * 8);
-    if (state.pitch < 0) state.pitch *= Math.max(0, 1 - dt * 8);
+    if (state.pitch < -0.025) state.pitch = THREE.MathUtils.damp(state.pitch, 0, 8, dt);
 
     if (state.iasKts > aircraft.vRotateKts * 0.65) {
       // Allow smooth rotation upward & downward, with mild nose-down settling only at low rotation speed
       const noseHeavy = state.iasKts < aircraft.vRotateKts * 0.85 ? -0.08 * state.pitch : 0;
       state.pitch = THREE.MathUtils.clamp(
         state.pitch + (cmdPitchRate * 0.85 + noseHeavy) * dt,
-        -0.04,
+        -0.025,
         0.28,
       );
     } else {
-      state.pitch += (0 - state.pitch) * Math.min(1, dt * 4);
+      // Subtle nose-down pitch squat onto nose oleo under heavy braking
+      const brakeDivePitch = -THREE.MathUtils.clamp((appliedDecelMs2 / GRAVITY) * 0.028, 0, 0.015);
+      state.pitch = THREE.MathUtils.damp(state.pitch, brakeDivePitch, 5, dt);
     }
 
     // Nosewheel steering (manual or Autoland ROLLOUT)
@@ -965,8 +1290,88 @@ export function stepFlightPhysics(
       THREE.MathUtils.clamp(groundSpd / 12, 0, 1) *
       (1 - THREE.MathUtils.clamp(groundSpd / 110, 0, 0.7));
     state.heading = wrapAngleRad(state.heading + steerInput * steerScale * 0.45 * dt);
+
+    // 3-point Oleo-Pneumatic Compression, Bogie Beam Tilt, Steering & Wheel Spin-Up
+    if (state.gearPosition > 0.5) {
+      const netWeightRatio = THREE.MathUtils.clamp(
+        (totalMassKg * GRAVITY - liftN) / Math.max(1, totalMassKg * GRAVITY),
+        0.04,
+        1.75,
+      );
+      const decelG = appliedDecelMs2 / GRAVITY + (state.reverseThrust ? 0.14 : 0);
+      const noseContactFrac = THREE.MathUtils.clamp(1 - (state.pitch - 0.012) / 0.042, 0, 1);
+      const brakingWeightTransfer = THREE.MathUtils.clamp(decelG * 0.55, 0, 0.36);
+
+      const cgNoseBias = THREE.MathUtils.clamp(state.noseGearLoadPct / 13.5, 0.55, 1.55);
+      const targetNoseComp = THREE.MathUtils.clamp(
+        (0.45 * netWeightRatio * cgNoseBias + brakingWeightTransfer) * noseContactFrac,
+        0,
+        1,
+      );
+      const aftShift = 1 + THREE.MathUtils.clamp(state.pitch * 1.4, 0, 0.28);
+      const lateralTurnShift = THREE.MathUtils.clamp(
+        steerInput * (groundSpd / 45) * 0.16 + state.roll * 2.2,
+        -0.32,
+        0.32,
+      );
+      const baseMainComp = THREE.MathUtils.clamp(0.52 * netWeightRatio * aftShift, 0.06, 1);
+      const targetLeftComp = THREE.MathUtils.clamp(baseMainComp * (1 - lateralTurnShift), 0.05, 1);
+      const targetRightComp = THREE.MathUtils.clamp(baseMainComp * (1 + lateralTurnShift), 0.05, 1);
+
+      state.gearNoseCompression = THREE.MathUtils.damp(state.gearNoseCompression, targetNoseComp, 8.5, dt);
+      state.gearLeftCompression = THREE.MathUtils.damp(state.gearLeftCompression, targetLeftComp, 8.5, dt);
+      state.gearRightCompression = THREE.MathUtils.damp(state.gearRightCompression, targetRightComp, 8.5, dt);
+
+      // Keep 4-wheel tandem bogie beam aligned parallel with runway during takeoff rotation / braking
+      const targetBogieTiltDeg =
+        -state.pitch * RAD2DEG - brakeEffort * THREE.MathUtils.clamp(groundSpd / 20, 0, 1) * 1.4;
+      state.gearBogieTiltDeg = THREE.MathUtils.damp(state.gearBogieTiltDeg, targetBogieTiltDeg, 11, dt);
+
+      // Nosewheel steering tiller/rudder sweep angle
+      const highSpeedDamp = 1 - THREE.MathUtils.clamp(state.groundSpeedKts / 95, 0, 0.78);
+      const targetSteerDeg =
+        state.gearNoseCompression > 0.03
+          ? THREE.MathUtils.clamp(steerInput * 52 * highSpeedDamp, -52, 52)
+          : 0;
+      state.gearNoseSteerDeg = THREE.MathUtils.damp(state.gearNoseSteerDeg, targetSteerDeg, 10, dt);
+
+      // Wheel angular spin-up via runway contact
+      const targetMainSpin = groundSpd / mainTireRadiusM;
+      state.gearMainWheelRadSec = THREE.MathUtils.damp(state.gearMainWheelRadSec, targetMainSpin, 18, dt);
+
+      if (state.gearNoseCompression > 0.03) {
+        const targetNoseSpin = groundSpd / noseTireRadiusM;
+        state.gearNoseWheelRadSec = THREE.MathUtils.damp(state.gearNoseWheelRadSec, targetNoseSpin, 18, dt);
+      } else {
+        // Nosewheels lifted during rotation: coast down via bearing drag
+        state.gearNoseWheelRadSec = THREE.MathUtils.damp(state.gearNoseWheelRadSec, 0, 0.45, dt);
+      }
+    } else {
+      state.gearNoseCompression = 0;
+      state.gearLeftCompression = 0;
+      state.gearRightCompression = 0;
+      state.gearNoseSteerDeg = 0;
+      state.gearMainWheelRadSec = 0;
+      state.gearNoseWheelRadSec = 0;
+    }
   } else {
     state.onGround = false;
+
+    // Airborne landing gear extension/retraction kinematics
+    state.gearNoseCompression = THREE.MathUtils.damp(state.gearNoseCompression, 0, 7, dt);
+    state.gearLeftCompression = THREE.MathUtils.damp(state.gearLeftCompression, 0, 7, dt);
+    state.gearRightCompression = THREE.MathUtils.damp(state.gearRightCompression, 0, 7, dt);
+    state.gearNoseSteerDeg = THREE.MathUtils.damp(state.gearNoseSteerDeg, 0, 8, dt);
+
+    // Authentic B787 hydraulic bogie beam tilt: +12.5 deg (aft wheels down) when extended in air, ~0 deg stowed
+    const targetAirBogieDeg =
+      state.gearPosition > 0.55 ? 12.5 * THREE.MathUtils.clamp((state.gearPosition - 0.55) / 0.35, 0, 1) : 0;
+    state.gearBogieTiltDeg = THREE.MathUtils.damp(state.gearBogieTiltDeg, targetAirBogieDeg, 4.5, dt);
+
+    // Airborne wheel spin coast-down (rapid hydraulic retraction braking when gear is selected UP)
+    const wheelBrakeLambda = state.gearDown ? 0.35 : 5.5;
+    state.gearMainWheelRadSec = THREE.MathUtils.damp(state.gearMainWheelRadSec, 0, wheelBrakeLambda, dt);
+    state.gearNoseWheelRadSec = THREE.MathUtils.damp(state.gearNoseWheelRadSec, 0, wheelBrakeLambda, dt);
 
     // Airborne rotational kinematics & aerodynamic stability
     // Longitudinal stability seeks 1G trimmed AoA (not AoA=0 dive!), plus Airbus FBW gentle path-hold when stick neutral
@@ -975,9 +1380,10 @@ export function stepFlightPhysics(
       Math.abs(state.elevatorInput) < 0.04 &&
       aircraft.cockpitType === 'airbus_sidestick';
     const aoaRestoringTarget = isManualNeutral ? aoaRad : trimAoaRad - state.pitchTrim * 0.25;
+    const cgStabilityGain = THREE.MathUtils.clamp(state.staticMarginPct / 13.0, 0.45, 1.55);
     const naturalPitchRestoring = state.apMaster
       ? 0
-      : (aoaRestoringTarget - aoaRad) * 0.42;
+      : (aoaRestoringTarget - aoaRad) * 0.42 * cgStabilityGain;
 
     // Mild dihedral roll restoring when stick neutral
     const naturalRollDamp =
@@ -1020,6 +1426,36 @@ export function stepFlightPhysics(
   state.radioAltFt = Math.max(0, (state.y - newGroundY) * M_TO_FT);
   if (state.altitudeFt > state.maxAltFt) {
     state.maxAltFt = state.altitudeFt;
+  }
+
+  // Step ECAM Control Panel (ALL cycle & T.O CONFIG test timer)
+  if (state.ecamAllCycling) {
+    state.ecamAllTimerSec += dt;
+    if (state.ecamAllTimerSec >= 2.0) {
+      state.ecamAllTimerSec = 0;
+      const cycleOrder: FlightState['ecamPage'][] = [
+        'ENG',
+        'BLEED',
+        'PRESS',
+        'ELEC',
+        'HYD',
+        'FUEL',
+        'APU',
+        'COND',
+        'DOOR',
+        'WHEEL',
+        'F_CTL',
+        'STS',
+      ];
+      const idx = cycleOrder.indexOf(state.ecamPage);
+      state.ecamPage = cycleOrder[(idx + 1) % cycleOrder.length];
+    }
+  }
+  if (state.ecamToConfigTested) {
+    state.ecamToConfigTimerSec = Math.max(0, state.ecamToConfigTimerSec - dt);
+    if (state.ecamToConfigTimerSec <= 0) {
+      state.ecamToConfigTested = false;
+    }
   }
 
   // Refresh live FMS fuel predictions, leg ETAs, and VREF once per second
